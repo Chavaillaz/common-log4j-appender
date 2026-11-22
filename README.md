@@ -633,7 +633,7 @@ to split it further.
 
 A feature request or a bug report is welcome as an issue, and a change as a pull request from a fork.
 
-The build needs **JDK 21 or later** and Maven 3.8 or later, and says so on an older one. Everything it checks
+The build needs **JDK 21 or later** and Maven 3.9 or later, and says so on an older one. Everything it checks
 runs with:
 
 ```shell
