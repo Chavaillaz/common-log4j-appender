@@ -645,7 +645,7 @@ A change is ready once that passes, which takes:
 - **Tests covering it.** They assert with [AssertJ](https://assertj.github.io/doc/), and each is named by a
   sentence saying what the library does (its `@DisplayName`). [scenarios.md](scenarios.md) lists those
   sentences, along with the scenarios deliberately left as they are: a test added, renamed or removed changes
-  that list too.
+  that list too. A test still running after a minute fails, rather than leaving the build hung on it.
 - **Imports in order**, which Checkstyle verifies (see [checkstyle.xml](checkstyle.xml)): the static ones,
   then those of `java`, `javax` and `jakarta`, then those of third parties, then those of `com.chavaillaz`,
   each group sorted alphabetically and separated from the next by a blank line, with no star import and none
