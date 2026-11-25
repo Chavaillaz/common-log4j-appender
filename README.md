@@ -57,6 +57,33 @@ module com.example.appender {
 }
 ```
 
+### Snapshots
+
+Every push to `master` passing the code quality checks publishes its snapshot, under the version of its POM, to
+[GitHub Packages](https://github.com/chavaillaz/common-log4j-appender/packages), for an application to try a
+change before its release. Maven downloads the latest build of that version once it looks for a newer one: once a
+day, or at every build run with `-U`. GitHub asks for a token to download from it, even for a public package: a
+personal access token (classic) with the `read:packages` scope, which goes in the settings of Maven
+(`~/.m2/settings.xml`) under the identifier of the repository the application declares:
+
+```xml
+<repository>
+    <id>github-common-log4j-appender</id>
+    <url>https://maven.pkg.github.com/chavaillaz/common-log4j-appender</url>
+    <releases>
+        <enabled>false</enabled>
+    </releases>
+</repository>
+```
+
+```xml
+<server>
+    <id>github-common-log4j-appender</id>
+    <username>YOUR_GITHUB_USERNAME</username>
+    <password>YOUR_TOKEN</password>
+</server>
+```
+
 ## How it works
 
 Four types are involved; you extend or implement each of them, the conversion only to customize the documents:
@@ -686,7 +713,9 @@ in the POM and in the dependency this page shows, and pushes that commit as a ta
 keeps its snapshot version, and takes the README naming the new version in a commit of its own, to push with
 the next ones.
 Publishing a GitHub release for that tag then starts the [workflow](.github/workflows/maven-publish.yml)
-building, signing and publishing the artifacts to Maven Central.
+building, signing and publishing the artifacts to Maven Central, and publishing the JAR to GitHub Packages. The
+same workflow publishes the snapshot of `master` to GitHub Packages once the code quality checks pass on a push,
+and can be run by hand on a branch to publish the snapshot of that branch.
 
 ## License
 
