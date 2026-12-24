@@ -172,8 +172,9 @@ public final class DeliveryOptions {
     }
 
     /**
-     * Minimum severity, compared with {@link Level#isMoreSpecificThan(Level)}, of an event flushing the batch
-     * right after it, so that an occasional severe event is not held back by settings favoring throughput.
+     * Minimum severity, compared with {@link Level#isMoreSpecificThan(Level)}, of an event flushing the batch,
+     * along with the events already queued behind it, so that an occasional severe event is not held back by
+     * settings favoring throughput, while a burst of them shares its requests rather than taking one each.
      * Defaults to {@code null}, disabling it.
      *
      * @return The flush level, or {@code null} if no severity flushes on its own
