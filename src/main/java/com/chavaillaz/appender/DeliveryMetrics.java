@@ -75,7 +75,8 @@ public final class DeliveryMetrics {
     }
 
     /**
-     * Documents in the pending batch, waiting to be transmitted or retried.
+     * Documents waiting to be transmitted or retried: the pending batch, and the rejected documents set aside until
+     * their retry.
      *
      * @return The number of pending documents
      */
@@ -84,7 +85,7 @@ public final class DeliveryMetrics {
     }
 
     /**
-     * Estimated size of the pending batch, {@code 0} while no byte limit is in effect.
+     * Estimated size of the pending documents, {@code 0} while no byte limit is in effect.
      *
      * @return The estimated pending size, in bytes
      */
@@ -215,7 +216,7 @@ public final class DeliveryMetrics {
         }
 
         /**
-         * Sets the documents in the pending batch, waiting to be transmitted or retried.
+         * Sets the documents waiting to be transmitted or retried.
          *
          * @param pendingDocuments The number of pending documents
          * @return This builder
@@ -226,7 +227,7 @@ public final class DeliveryMetrics {
         }
 
         /**
-         * Sets the estimated size of the pending batch.
+         * Sets the estimated size of the pending documents.
          *
          * @param pendingBytes The estimated pending size, in bytes
          * @return This builder

@@ -23,6 +23,7 @@ final class Chunk<T> {
 
     private final List<T> elements;
     private final List<FailureRun> runs;
+    private final boolean apart;
     private final long sequence = SEQUENCE.incrementAndGet();
 
     /**
@@ -38,8 +39,13 @@ final class Chunk<T> {
      * @param runs     The failure streaks of these elements, run by run (see {@link FailureRun})
      */
     Chunk(List<T> elements, List<FailureRun> runs) {
+        this(elements, runs, false);
+    }
+
+    private Chunk(List<T> elements, List<FailureRun> runs, boolean apart) {
         this.elements = Collections.unmodifiableList(elements);
         this.runs = runs;
+        this.apart = apart;
     }
 
     /**
@@ -58,6 +64,25 @@ final class Chunk<T> {
      */
     List<FailureRun> runs() {
         return runs;
+    }
+
+    /**
+     * Whether the transport rejected these elements while it accepted others, which has them sent again in requests
+     * of their own (see {@link RejectedElements}): a failure of theirs is no sign that the transport is down.
+     *
+     * @return {@code true} for elements sent, or to send, apart from the pending batch
+     */
+    boolean isApart() {
+        return apart;
+    }
+
+    /**
+     * The same elements with their failure streaks, to send apart from the pending batch (see {@link #isApart()}).
+     *
+     * @return The chunk to send
+     */
+    Chunk<T> apart() {
+        return new Chunk<>(elements, runs, true);
     }
 
     /**
@@ -103,7 +128,7 @@ final class Chunk<T> {
      *
      * @param accepted The elements not reported as rejected, in their original order
      * @param rejected The elements reported as rejected, in their original order, with the failure streaks
-     *                 they had before this attempt
+     *                 they had before this attempt, to send apart once others were accepted
      * @param foreign  How many of the instances reported as rejected the chunk does not hold, ignored
      * @param <T>      The type of element
      */
@@ -141,7 +166,7 @@ final class Chunk<T> {
                 accepted.add(element);
             }
         }
-        return new Partition<>(accepted, new Chunk<>(actuallyRejected, rejectedRuns),
+        return new Partition<>(accepted, new Chunk<>(actuallyRejected, rejectedRuns, apart || !accepted.isEmpty()),
                 rejectedIdentity.size() - held.size());
     }
 
@@ -151,7 +176,8 @@ final class Chunk<T> {
      *
      * @param givenUp       The elements that reached the maximum number of consecutive failures, in their
      *                      original order, as an unmodifiable list
-     * @param retried       The other elements, in their original order, with the failure streaks they reached
+     * @param retried       The other elements, in their original order, with the failure streaks they reached,
+     *                      to send apart if this chunk was
      * @param highestStreak The highest failure streak among the elements retried, {@code 0} if there are none
      * @param <T>           The type of element
      */
@@ -183,7 +209,7 @@ final class Chunk<T> {
                 highestStreak = Math.max(highestStreak, streak);
             }
         }
-        return new AfterFailure<>(Collections.unmodifiableList(givenUp), new Chunk<>(retried, retriedRuns),
+        return new AfterFailure<>(Collections.unmodifiableList(givenUp), new Chunk<>(retried, retriedRuns, apart),
                 highestStreak);
     }
 

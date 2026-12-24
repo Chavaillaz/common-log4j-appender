@@ -97,14 +97,17 @@ public final class DeliveryHealth {
     public enum Status {
 
         /**
-         * The last transmission attempt succeeded, or none was made yet.
+         * The last transmission attempt succeeded, or none was made yet, and no rejected document waits for its
+         * retry.
          */
         UP,
 
         /**
-         * The last transmission attempt failed, in whole or in part, and no backoff holds the next one off: it
-         * goes out with the next flush, or with the next document when not batching, retrying what failed unless
-         * it was given up on.
+         * The last transmission attempt failed, and no backoff holds the next one off: it goes out with the next
+         * flush, or with the next document when not batching, retrying what failed unless it was given up on.
+         * <p>
+         * Or documents the downstream system rejected, while it accepted the others of their request, wait for
+         * their retry, everything else being delivered meanwhile: the time since the last success tells it apart.
          */
         RETRYING,
 

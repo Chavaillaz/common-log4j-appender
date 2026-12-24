@@ -39,6 +39,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.Level;
@@ -585,12 +586,49 @@ class AbstractLogDeliveryAppenderTest {
             appender.stop(1, SECONDS);
         }
 
+        @Test
+        @DisplayName("Retries a rejected document once its retry backoff elapsed, before any other event comes")
+        void testRetriesARejectedDocumentWithoutAnotherEvent() throws Exception {
+            // given: a first request of two documents accepted but for the last one, which then waits on its own for
+            // a retry backoff of up to 100 ms
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(2)
+                    .retryBackoff(Duration.ofMillis(100))
+                    .maxRetryBackoff(Duration.ofMillis(100))
+                    .flushInterval(Duration.ofMillis(200)).build();
+            var delivered = new CountDownLatch(1);
+            var appender = appenderAnsweringItsFirstRequest(configuration, delivered,
+                    documents -> TransmissionResult.partialFailure(List.of(documents.getLast()), null));
+
+            // when: the application falls quiet after these events
+            appender.start();
+            appender.append(realLogEvent("accepted"));
+            appender.append(realLogEvent("last words"));
+
+            // then: no batch taking that document along, the periodic flush alone sends it again
+            assertThat(delivered.await(5, SECONDS)).as("The rejected document should have been retried").isTrue();
+
+            // cleanup
+            appender.stop(1, SECONDS);
+        }
+
         /**
          * An appender whose delivery fails its first request, as during a short outage, and releases the given
          * latch once a later one is accepted.
          */
         private AbstractLogDeliveryAppender<TestLogConfiguration> appenderFailingItsFirstRequest(
                 TestLogConfiguration configuration, CountDownLatch delivered) {
+            return appenderAnsweringItsFirstRequest(configuration, delivered,
+                    documents -> TransmissionResult.failure(new IllegalStateException("Simulated outage")));
+        }
+
+        /**
+         * An appender whose delivery gives its first request the given answer, and releases the given latch once a
+         * later one is accepted.
+         */
+        private AbstractLogDeliveryAppender<TestLogConfiguration> appenderAnsweringItsFirstRequest(
+                TestLogConfiguration configuration, CountDownLatch delivered,
+                Function<List<Map<String, Object>>, TransmissionResult<Map<String, Object>>> firstAnswer) {
             var attempts = new AtomicInteger();
             return new AbstractLogDeliveryAppender<>("appender-name", null, configuration) {
                 @Override
@@ -599,7 +637,7 @@ class AbstractLogDeliveryAppenderTest {
                         @Override
                         protected CompletableFuture<TransmissionResult<Map<String, Object>>> sendBulk(List<Map<String, Object>> documents) {
                             if (attempts.incrementAndGet() == 1) {
-                                return completedFuture(TransmissionResult.failure(new IllegalStateException("Simulated outage")));
+                                return completedFuture(firstAnswer.apply(documents));
                             }
                             delivered.countDown();
                             return completedFuture(TransmissionResult.success());

@@ -11,7 +11,8 @@ import org.jspecify.annotations.Nullable;
  * <p>
  * Consulted once per failed attempt, with the highest failure streak among the elements it puts back for a
  * retry ({@code 1} after their first failure). Holding off delays newly accumulated elements too: the point is
- * to stop sending for a while, not to reorder what is sent.
+ * to stop sending for a while, not to reorder what is sent. The elements a transport rejected while it accepted
+ * others of the same request wait on their own instead, everything else being sent meanwhile.
  *
  * @see #exponential(Duration, Duration)
  */
@@ -20,7 +21,7 @@ public interface BackoffPolicy {
 
     /**
      * Never waits: a retry is attempted at the next opportunity (the next flush, or the next element with
-     * batching disabled).
+     * batching disabled, which leaves rejected elements to the next flush).
      *
      * @return A policy that never delays a retry
      */

@@ -32,6 +32,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.chavaillaz.appender.DeliveryHealth;
 import com.chavaillaz.appender.TransmissionResult;
@@ -528,16 +530,6 @@ class BatcherTest {
             // then: they are given up on in turn, the accepted one never being
             assertThat(Set.copyOf(dropped)).isEqualTo(Set.of("old-1", "old-2", "old-3", "fresh-2", "fresh-3"));
             assertThat(dropped).hasSize(5);
-        }
-
-        private static void awaitStatus(Batcher<String> batcher, DeliveryHealth.Status status) throws InterruptedException {
-            long deadlineNanos = System.nanoTime() + SECONDS.toNanos(5);
-            while (batcher.health().status() != status) {
-                if (System.nanoTime() > deadlineNanos) {
-                    throw new AssertionError("Timed out waiting for the engine to be " + status);
-                }
-                Thread.sleep(1);
-            }
         }
 
         private static void awaitBackoffElapsed(Batcher<String> batcher) throws InterruptedException {
@@ -1072,6 +1064,297 @@ class BatcherTest {
                     .noneMatch(status -> status.contains("rejected element(s)"));
         }
 
+        @ParameterizedTest(name = "with a flush threshold of {0}")
+        @ValueSource(ints = {1, 2})
+        @DisplayName("Sends the next batch as soon as it is due, whatever was rejected out of the one before")
+        void testRejectedElementsHoldNothingElseBack(int flushThreshold) throws Exception {
+            // given: a backoff far longer than this test
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(flushThreshold)
+                    .backoff(consecutiveFailures -> 60_000)
+                    .transport(rejectingPoison(transmitted))
+                    .build();
+
+            // when
+            batcher.add(List.of("a", "poison"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("b", "c"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("d"));
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then: the transport accepts what it is given, which used to pile up for as long as the element it
+            // rejected had to wait for, the oldest being discarded past the pending limits
+            assertThat(transmitted).containsExactly(List.of("a", "poison"), List.of("b", "c"), List.of("d"));
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(1, 0, 0, 4, 1, 0));
+        }
+
+        @Test
+        @DisplayName("Sends a rejected element again apart from the others, by the first flush once its own delay is over")
+        void testRejectedElementIsSentAgainApartOnceItsDelayIsOver() throws Exception {
+            // given: a policy asking for a minute after the first request, and for no delay after the next ones, as
+            // any number below one does, and one transmission at a time, so that they keep their order
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var delaysAsked = new AtomicInteger();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxConcurrentTransmissions(1)
+                    .backoff(consecutiveFailures -> delaysAsked.incrementAndGet() == 1 ? 60_000 : Long.MIN_VALUE)
+                    .transport(rejectingPoison(transmitted))
+                    .build();
+            batcher.add(List.of("a", "poison-1"));
+            batcher.add(List.of("b", "poison-2"));
+
+            // when: a batch reaches the threshold, then another one is flushed under it
+            batcher.add(List.of("c", "d"));
+            batcher.add(List.of("e"));
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then: the flush alone sends an element again, once its own delay is over, and after what was not
+            // sent yet
+            assertThat(transmitted).containsExactly(List.of("a", "poison-1"), List.of("b", "poison-2"), List.of("c", "d"),
+                    List.of("e"), List.of("poison-2"));
+        }
+
+        @Test
+        @DisplayName("Waits for the delay of a rejected element before sending it again")
+        void testRejectedElementWaitsForItsDelay() throws Exception {
+            // given: a transport rejecting "poison" out of its first request alone
+            var attemptNanos = new CopyOnWriteArrayList<Long>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .backoff(consecutiveFailures -> 50)
+                    .transport(elements -> {
+                        attemptNanos.add(System.nanoTime());
+                        return completedFuture(attemptNanos.size() == 1
+                                ? TransmissionResult.partialFailure(List.of(elements.getLast()), null)
+                                : TransmissionResult.success());
+                    })
+                    .build();
+            batcher.add(List.of("a", "poison"));
+            batcher.awaitPendingTransmissions();
+
+            // when: flushed over and over until it is accepted
+            long deadlineNanos = System.nanoTime() + SECONDS.toNanos(5);
+            while (batcher.metrics().transmittedElements() < 2 && System.nanoTime() < deadlineNanos) {
+                batcher.flush();
+                batcher.awaitPendingTransmissions();
+            }
+
+            // then
+            assertThat(attemptNanos).hasSize(2);
+            assertThat(attemptNanos.get(1) - attemptNanos.get(0)).isGreaterThanOrEqualTo(Duration.ofMillis(50).toNanos());
+        }
+
+        @Test
+        @DisplayName("Holds nothing back when a request of rejected elements alone fails altogether")
+        void testRejectedElementsFailingOnTheirOwnHoldNothingElseBack() throws Exception {
+            // given: a transport failing a request of which it accepts nothing, and a policy asking for a minute
+            // from the second failure of an element on
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .backoff(consecutiveFailures -> consecutiveFailures == 1 ? 0 : 60_000)
+                    .transport(rejectingPoison(transmitted))
+                    .build();
+            batcher.add(List.of("a", "poison"));
+            batcher.awaitPendingTransmissions();
+
+            // when: the rejected element is sent again, then the next batch fills up
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("b", "c"));
+            batcher.awaitPendingTransmissions();
+
+            // then: that failure tells nothing of the transport, which only waits to be given the element again
+            assertThat(transmitted).containsExactly(List.of("a", "poison"), List.of("poison"), List.of("b", "c"));
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.RETRYING);
+        }
+
+        @Test
+        @DisplayName("Ends the backoff of an earlier failure once a request is accepted in part")
+        void testPartialSuccessEndsTheBackoff() throws Exception {
+            // given: two transmissions in flight, each answered once told to, and a backoff far longer than this
+            // test
+            var partlyAccepted = new CompletableFuture<TransmissionResult<String>>();
+            var failed = new CompletableFuture<TransmissionResult<String>>();
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .backoff(consecutiveFailures -> 60_000)
+                    .transport(elements -> {
+                        transmitted.add(elements);
+                        if (elements.contains("poison")) {
+                            return partlyAccepted;
+                        }
+                        return transmitted.size() <= 2 ? failed : completedFuture(TransmissionResult.success());
+                    })
+                    .build();
+            batcher.add(List.of("a", "poison"));
+            batcher.add(List.of("b", "c"));
+
+            // when: one fails, which holds transmissions off for a minute, then the other is accepted in part
+            failed.complete(TransmissionResult.failure(null));
+            awaitStatus(batcher, DeliveryHealth.Status.BACKING_OFF);
+            partlyAccepted.complete(TransmissionResult.partialFailure(List.of("poison"), null));
+            batcher.awaitPendingTransmissions();
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then: the transport answering again, what failed went out with that flush rather than a minute later
+            assertThat(transmitted).containsExactlyInAnyOrder(List.of("a", "poison"), List.of("b", "c"), List.of("b", "c"));
+        }
+
+        @Test
+        @DisplayName("Holds everything back after a request accepting nothing, even if it names the elements it rejected")
+        void testRequestAcceptingNothingHoldsEverythingBack() throws Exception {
+            // given: requests of two elements at most, and a policy asking for no delay after the first one, accepted
+            // in part, then for one far longer than this test
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var delaysAsked = new AtomicInteger();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxRequestElements(2)
+                    .maxConcurrentTransmissions(1)
+                    .backoff(consecutiveFailures -> delaysAsked.incrementAndGet() == 1 ? 0 : 60_000)
+                    .transport(elements -> {
+                        transmitted.add(elements);
+                        return completedFuture(TransmissionResult.partialFailure(
+                                elements.stream().filter(element -> element.startsWith("poison")).toList(), null));
+                    })
+                    .build();
+            batcher.add(List.of("a", "poison-1"));
+            batcher.awaitPendingTransmissions();
+
+            // when: an element is rejected alone in its request
+            batcher.add(List.of("b", "c", "poison-2"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("d", "e"));
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then: nothing tells that element from a transport rejecting everything, as one overloaded does, so that
+            // the one rejected before waits as well, although its own delay is over
+            assertThat(transmitted).containsExactly(List.of("a", "poison-1"), List.of("b", "c"), List.of("poison-2"));
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.BACKING_OFF);
+        }
+
+        @Test
+        @DisplayName("Gives up on a rejected element at once when a single failure is allowed, and holds nothing back")
+        void testRejectedElementGivenUpOnAtOnce() throws Exception {
+            // given
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            var reasons = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxConsecutiveFailures(1)
+                    .transport(rejectingPoison(transmitted))
+                    .listener(recordingDrops(dropped, reasons))
+                    .build();
+
+            // when
+            batcher.add(List.of("a", "poison"));
+            batcher.awaitPendingTransmissions();
+
+            // then: nothing is left to retry, and the transport accepted the other element
+            assertThat(dropped).containsExactly("poison");
+            assertThat(reasons).containsExactly("maximum consecutive transmission failures exceeded");
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.UP);
+
+            // when
+            batcher.add(List.of("b", "c"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).containsExactly(List.of("a", "poison"), List.of("b", "c"));
+        }
+
+        @Test
+        @DisplayName("Splits the rejected elements it sends again within the request limits")
+        void testRejectedElementsAreSplitWithinTheRequestLimits() throws Exception {
+            // given: requests of 30 bytes at most with elements of 10, the first two rejecting two of them each
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(6)
+                    .elementSize(element -> 10)
+                    .maxRequestBytes(30L)
+                    .maxConcurrentTransmissions(1)
+                    .transport(rejectingPoison(transmitted))
+                    .build();
+            batcher.add(List.of("a", "poison-1", "poison-2", "b", "poison-3", "poison-4"));
+            batcher.awaitPendingTransmissions();
+
+            // when: they are sent again twice, each request failing altogether
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted.subList(2, transmitted.size())).containsExactly(
+                    List.of("poison-1", "poison-2", "poison-3"), List.of("poison-4"),
+                    List.of("poison-1", "poison-2", "poison-3"), List.of("poison-4"));
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.RETRYING);
+        }
+
+        @Test
+        @DisplayName("Sends rejected elements a last time when closed, whatever is left of their delay")
+        void testCloseSendsRejectedElementsALastTime() throws Exception {
+            // given: a transport rejecting "poison" out of its first request alone, and a delay far longer than
+            // this test
+            var attempts = new AtomicInteger();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .backoff(consecutiveFailures -> 60_000)
+                    .transport(elements -> completedFuture(attempts.incrementAndGet() == 1
+                            ? TransmissionResult.partialFailure(List.of(elements.getLast()), null)
+                            : TransmissionResult.success()))
+                    .listener(recordingDrops(dropped, new ArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "poison"));
+            batcher.awaitPendingTransmissions();
+
+            // when
+            batcher.close();
+
+            // then
+            assertThat(attempts).hasValue(2);
+            assertThat(batcher.metrics().transmittedElements()).isEqualTo(2);
+            assertThat(dropped).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Reports once the elements rejected before a close, and by its last transmission")
+        void testCloseReportsRejectedElementsOnce() throws Exception {
+            // given: one element rejected already, and another one still pending
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            var reasons = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxConcurrentTransmissions(1)
+                    .transport(rejectingPoison(transmitted))
+                    .listener(recordingDrops(dropped, reasons))
+                    .build();
+            batcher.add(List.of("a", "poison-1"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("poison-2"));
+
+            // when
+            batcher.close();
+
+            // then
+            assertThat(transmitted).containsExactly(List.of("a", "poison-1"), List.of("poison-2"), List.of("poison-1"));
+            assertThat(dropped).containsExactlyInAnyOrder("poison-1", "poison-2");
+            assertThat(reasons).containsExactly("still pending when closed");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(0, 0, 0, 1, 3, 2));
+        }
+
     }
 
     @Nested
@@ -1357,6 +1640,166 @@ class BatcherTest {
 
             // then: neither limit did anything, despite being far below what three elements would weigh
             assertThat(transmitted).containsExactly(List.of("a", "b", "c"));
+        }
+
+        @Test
+        @DisplayName("Discards the elements it set aside, oldest first, before those of the batch filling up behind them")
+        void testRejectedElementsAreDiscardedFirst() throws Exception {
+            // given: at most four pending elements, those of a first request being all rejected but one
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            var reasons = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(100)
+                    .maxPendingElements(4)
+                    .elementSize(element -> 10)
+                    .transport(rejectingPoison(transmitted))
+                    .listener(recordingDrops(dropped, reasons))
+                    .build();
+            batcher.add(List.of("poison-1", "poison-2", "poison-3", "poison-4", "a"));
+            batcher.awaitPendingTransmissions();
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(4, 40, 0, 1, 1, 0));
+
+            // when
+            batcher.add(List.of("b"));
+            awaitDropped(dropped, 1);
+
+            // then: the new element took the place of the oldest one, rather than leaving on its own, as every
+            // later one would
+            assertThat(dropped).containsExactly("poison-1");
+            assertThat(reasons).containsExactly("maximum pending elements exceeded");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(4, 40, 0, 1, 1, 1));
+            assertThat(transmitted).hasSize(1);
+
+            // when: the batch fills up to half of the limit
+            batcher.add(List.of("c"));
+            batcher.awaitPendingTransmissions();
+
+            // then: it leaves, nothing else having to be discarded for it
+            assertThat(transmitted.getLast()).containsExactly("b", "c");
+            assertThat(dropped).containsExactly("poison-1");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 30, 0, 3, 1, 1));
+        }
+
+        @Test
+        @DisplayName("Discards the elements it set aside first past the maximum pending size as well")
+        void testRejectedElementsAreDiscardedFirstBySize() throws Exception {
+            // given: at most 40 pending bytes with elements of 10, those of a first request being all rejected but one
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            var reasons = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(100)
+                    .elementSize(element -> 10)
+                    .maxPendingBytes(40L)
+                    .transport(rejectingPoison(transmitted))
+                    .listener(recordingDrops(dropped, reasons))
+                    .build();
+            batcher.add(List.of("poison-1", "poison-2", "poison-3", "poison-4", "a"));
+            batcher.awaitPendingTransmissions();
+
+            // when
+            batcher.add(List.of("b"));
+            awaitDropped(dropped, 1);
+
+            // then
+            assertThat(dropped).containsExactly("poison-1");
+            assertThat(reasons).containsExactly("maximum pending bytes exceeded");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(4, 40, 0, 1, 1, 1));
+            assertThat(transmitted).hasSize(1);
+
+            // when
+            batcher.add(List.of("c"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted.getLast()).containsExactly("b", "c");
+            assertThat(dropped).containsExactly("poison-1");
+        }
+
+        @Test
+        @DisplayName("Sends a batch filling a pending limit along with what is set aside, rather than discarding any of it")
+        void testBatchFillingTheLimitWithRejectedElementsIsSent() throws Exception {
+            // given: at most four pending elements, the limit being what sends a batch, and one element set aside
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(100)
+                    .maxPendingElements(4)
+                    .transport(rejectingPoison(transmitted))
+                    .listener(recordingDrops(dropped, new ArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "b", "c", "poison"));
+            batcher.awaitPendingTransmissions();
+
+            // when
+            batcher.add(List.of("d", "e"));
+            batcher.awaitPendingTransmissions();
+            assertThat(transmitted).hasSize(1);
+            batcher.add(List.of("f"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).containsExactly(List.of("a", "b", "c", "poison"), List.of("d", "e", "f"));
+            assertThat(dropped).isEmpty();
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("Discards the oldest of the elements a request rejected when the batch filled up meanwhile")
+        void testRejectedElementsPastTheLimitAreDiscarded() throws Exception {
+            // given: at most three pending elements, two being stacked while a first request waits for its answer
+            var answer = new CompletableFuture<TransmissionResult<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            var reasons = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(100)
+                    .maxPendingElements(3)
+                    .transport(elements -> answer)
+                    .listener(recordingDrops(dropped, reasons))
+                    .build();
+            batcher.add(List.of("a", "poison-1", "poison-2"));
+            batcher.add(List.of("b", "c"));
+
+            // when
+            answer.complete(TransmissionResult.partialFailure(List.of("poison-1", "poison-2"), null));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(dropped).containsExactly("poison-1");
+            assertThat(reasons).containsExactly("maximum pending elements exceeded");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 0, 0, 1, 1, 1));
+        }
+
+        @Test
+        @DisplayName("Reports together the elements it set aside and those of the batch when it discards both at once")
+        void testRejectedAndPendingElementsDiscardedAtOnceAreReported() throws Exception {
+            // given: at most three pending elements, one being set aside and another one stacked while a request of
+            // three waits for its answer
+            var answer = new CompletableFuture<TransmissionResult<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            var reasons = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(100)
+                    .maxPendingElements(3)
+                    .transport(elements -> elements.contains("poison")
+                            ? completedFuture(TransmissionResult.partialFailure(List.of("poison"), null))
+                            : answer)
+                    .listener(recordingDrops(dropped, reasons))
+                    .build();
+            batcher.add(List.of("a", "b", "poison"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("c", "d", "e"));
+            batcher.add(List.of("f"));
+
+            // when: that request fails, which puts its elements back
+            answer.complete(TransmissionResult.failure(null));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(dropped).containsExactly("poison", "c");
+            assertThat(reasons).containsExactly("maximum pending elements exceeded");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 0, 0, 2, 2, 2));
         }
 
         private static boolean isModifiable(List<String> elements) {
@@ -1817,6 +2260,49 @@ class BatcherTest {
         }
 
         @Test
+        @DisplayName("Reports elements a transmission accepted in part hands back after closing drained the batch")
+        void testElementsRejectedAfterCloseDrainedAreReported() throws Exception {
+            // given: a listener holding up the handling of what was rejected until closing drained the batch
+            var dropped = new CopyOnWriteArrayList<String>();
+            var reasons = new CopyOnWriteArrayList<String>();
+            var failing = new CountDownLatch(1);
+            var resume = new CountDownLatch(1);
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .transport(rejectingPoison(new ArrayList<>()))
+                    .listener(new BatcherListener<>() {
+                        @Override
+                        public void onFailed(int count, @Nullable Throwable cause) {
+                            failing.countDown();
+                            try {
+                                resume.await();
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+
+                        @Override
+                        public void onDropped(List<String> elements, String reason) {
+                            reasons.add(reason);
+                            dropped.addAll(elements);
+                        }
+                    })
+                    .build();
+            batcher.add(List.of("a", "poison"));
+            assertThat(failing.await(2, SECONDS)).as("The transmission should have failed in part").isTrue();
+
+            // when: closing gives up waiting for the handling of that failure, which then hands the element back
+            batcher.close(Duration.ofMillis(200));
+            assertThat(dropped).as("The element is still held by the handling of its failure").isEmpty();
+            resume.countDown();
+            awaitDropped(dropped, 1);
+
+            // then: it is reported rather than set aside for a flush that never comes, and the accepted one is not
+            assertThat(dropped).containsExactly("poison");
+            assertThat(reasons).containsExactly("still pending when closed");
+        }
+
+        @Test
         @DisplayName("Reports elements submitted after being closed as dropped instead of stacking them for nobody")
         void testElementsSubmittedAfterCloseAreReported() {
             // given
@@ -2221,6 +2707,42 @@ class BatcherTest {
         }
 
         @Test
+        @DisplayName("Still sets rejected elements aside when the listener and the backoff policy throw an Error")
+        void testFaultyCollaboratorsDoNotLoseRejectedElements() throws Exception {
+            // given: a listener throwing whatever it is notified of, and a policy throwing too, both called between
+            // the answer and the moment the rejected element is set aside
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .backoff(consecutiveFailures -> {
+                        throw new StackOverflowError("policy blew up");
+                    })
+                    .transport(rejectingPoison(transmitted))
+                    .listener(new BatcherListener<>() {
+                        @Override
+                        public void onSucceeded(int count, long durationMillis) {
+                            throw new StackOverflowError("listener blew up");
+                        }
+
+                        @Override
+                        public void onFailed(int count, @Nullable Throwable cause) {
+                            throw new StackOverflowError("listener blew up");
+                        }
+                    })
+                    .build();
+
+            // when
+            batcher.add(List.of("a", "poison"));
+            batcher.awaitPendingTransmissions();
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then: that element alone is sent again, by the next flush, and still waits for the one after
+            assertThat(transmitted).containsExactly(List.of("a", "poison"), List.of("poison"));
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(1, 0, 0, 1, 2, 0));
+        }
+
+        @Test
         @DisplayName("Treats a measurement throwing an Error as weightless instead of propagating to the caller")
         void testElementSizeThrowingAnErrorIsTolerated() throws Exception {
             // given: a measurement throwing an Error, called by add() on a batch already appended to but not
@@ -2471,6 +2993,39 @@ class BatcherTest {
         }
 
         @Test
+        @DisplayName("Retries the rejected elements an interrupted flush put back in their order, oldest first")
+        void testRejectedElementsPutBackOnInterruptAreRetriedInOrder() throws Exception {
+            // given: requests of two elements, three rejected elements, and the single transmission permit held by
+            // a transmission answering once told to
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var answer = new CompletableFuture<TransmissionResult<String>>();
+            Function<List<String>, CompletableFuture<TransmissionResult<String>>> transport = rejectingPoison(transmitted);
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxRequestElements(2)
+                    .maxConcurrentTransmissions(1)
+                    .transport(elements -> elements.contains("held") ? answer : transport.apply(elements))
+                    .build();
+            batcher.add(List.of("a", "poison-1", "b", "poison-2", "c", "poison-3"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("held", "held"));
+
+            // when: flushed by an interrupted thread, which puts them all back untried
+            Thread.currentThread().interrupt();
+            batcher.flush();
+            boolean stillInterrupted = Thread.interrupted();
+            answer.complete(TransmissionResult.success());
+            batcher.awaitPendingTransmissions();
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(stillInterrupted).isTrue();
+            assertThat(transmitted.subList(3, transmitted.size()))
+                    .containsExactly(List.of("poison-1", "poison-2"), List.of("poison-3"));
+        }
+
+        @Test
         @DisplayName("Bounds how many drop notifications a slow listener can have in flight at once")
         void testSlowListenerCannotAccumulateDropNotifications() throws Exception {
             // given: a listener that never returns, and a pending cap of one so that every add() past the first
@@ -2644,6 +3199,70 @@ class BatcherTest {
             long checkedBy = System.nanoTime();
             assertThat(health.status()).isEqualTo(DeliveryHealth.Status.RETRYING);
             assertThat(health.sinceLastSuccess().toNanos()).isLessThanOrEqualTo(checkedBy - sentAfter);
+        }
+
+        @Test
+        @DisplayName("Reports itself retrying while rejected elements wait, up once they are accepted")
+        void testHealthReflectsTheRejectedElementsWaiting() throws Exception {
+            // given: a transport rejecting "b" until told to accept it
+            var accepting = new AtomicBoolean();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .transport(elements -> completedFuture(TransmissionResult.partialFailure(
+                            elements.stream().filter(element -> element.equals("b") && !accepting.get()).toList(), null)))
+                    .build();
+
+            // when: rejected, whatever is accepted after it
+            batcher.add(List.of("a", "b"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("c", "d"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.RETRYING);
+
+            // when
+            accepting.set(true);
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(batcher.metrics().transmittedElements()).isEqualTo(4);
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.UP);
+        }
+
+        @ParameterizedTest(name = "rejected by name: {0}")
+        @ValueSource(booleans = {true, false})
+        @DisplayName("Reports itself retrying once rejected elements sent again failed altogether, until the next success")
+        void testHealthReflectsTheFailureOfRejectedElements(boolean byName) throws Exception {
+            // given: an element rejected out of a first request, then failing on its own, two failures being allowed
+            var requests = new AtomicInteger();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxConsecutiveFailures(2)
+                    .transport(elements -> completedFuture(switch (requests.incrementAndGet()) {
+                        case 1 -> TransmissionResult.partialFailure(List.of(elements.getLast()), null);
+                        case 2 -> byName ? TransmissionResult.partialFailure(elements, null) : TransmissionResult.failure(null);
+                        default -> TransmissionResult.success();
+                    }))
+                    .build();
+            batcher.add(List.of("a", "b"));
+            batcher.awaitPendingTransmissions();
+
+            // when
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+
+            // then: nothing is left to retry, but nothing was accepted since either, as during an outage
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(0, 0, 0, 1, 2, 1));
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.RETRYING);
+
+            // when: the next batch is accepted, that failure holding nothing back
+            batcher.add(List.of("c", "d"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.UP);
         }
 
         @Test
@@ -2876,6 +3495,46 @@ class BatcherTest {
                 .transport(transport)
                 .listener(listener)
                 .build();
+    }
+
+    /**
+     * A transport recording its requests and rejecting the elements named "poison...": by name when it accepts
+     * others of the request, and failing the request when it accepts none, as a delivery whose downstream system
+     * answers for each document does.
+     */
+    private static Function<List<String>, CompletableFuture<TransmissionResult<String>>> rejectingPoison(
+            List<List<String>> transmitted) {
+        return elements -> {
+            transmitted.add(elements);
+            List<String> rejected = elements.stream().filter(element -> element.startsWith("poison")).toList();
+            if (rejected.isEmpty()) {
+                return completedFuture(TransmissionResult.success());
+            }
+            return completedFuture(rejected.size() == elements.size()
+                    ? TransmissionResult.failure(null)
+                    : TransmissionResult.partialFailure(rejected, null));
+        };
+    }
+
+    private static BatcherListener<String> recordingDrops(List<String> dropped, List<String> reasons) {
+        return new BatcherListener<>() {
+            @Override
+            public void onDropped(List<String> elements, String reason) {
+                // The elements last, which a test waits for before it looks at the reasons
+                reasons.add(reason);
+                dropped.addAll(elements);
+            }
+        };
+    }
+
+    private static void awaitStatus(Batcher<String> batcher, DeliveryHealth.Status status) throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + SECONDS.toNanos(5);
+        while (batcher.health().status() != status) {
+            if (System.nanoTime() > deadlineNanos) {
+                throw new AssertionError("Timed out waiting for the engine to be " + status);
+            }
+            Thread.sleep(1);
+        }
     }
 
     private static void awaitDropped(List<String> dropped, int expected) throws InterruptedException {

@@ -11,7 +11,9 @@ import org.jspecify.annotations.Nullable;
  * <p>
  * A {@link PartialFailure} tells that only some elements were rejected, a malformed document in a bulk
  * response for instance, rather than the whole request failing, so that only those are retried and counted
- * against the limit of consecutive failures.
+ * against the limit of consecutive failures. The downstream system accepting the others, they are retried on
+ * their own, holding nothing else back, even when rejected again. Rejecting every element of any other request,
+ * it counts as a {@link Failure}, which holds back everything.
  * <p>
  * Its elements are matched against the request <strong>by reference, not {@code equals()}</strong>, equal
  * documents being common (a repeated message for instance): report the very instances the transport was

@@ -211,7 +211,8 @@ final class EventWorker {
      * Starts the background thread, by the thread applying the configuration rather than by the first thread to
      * log, whose thread group and priority it would take, and schedules the periodic flush, sending what would
      * otherwise wait for the next event, however long that takes: a batch under the threshold, documents stacked
-     * while the retry backoff holds transmissions off, or put back by a failed transmission.
+     * while the retry backoff holds transmissions off, or put back by a failed transmission. The documents rejected
+     * out of a transmission accepted in part wait for it whatever events come, unless an urgent one flushes first.
      */
     void start() {
         executor.prestartCoreThread();

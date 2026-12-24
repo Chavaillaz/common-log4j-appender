@@ -54,7 +54,8 @@ public final class BatcherBuilder<T> {
     }
 
     /**
-     * Sets the maximum number of elements a pending batch can hold in memory. Defaults to {@code 10'000}.
+     * Sets the maximum number of elements a pending batch can hold in memory, along with the rejected ones set aside
+     * until their retry. Defaults to {@code 10'000}.
      *
      * @param maxPendingElements The maximum number of pending elements
      * @return This builder
@@ -89,9 +90,9 @@ public final class BatcherBuilder<T> {
     }
 
     /**
-     * Sets the maximum estimated size a pending batch can reach in memory. Has no effect unless
-     * {@link #elementSize(ToLongFunction)} is also set. Defaults to {@link Long#MAX_VALUE} (unbounded); a
-     * non-positive value also disables the limit.
+     * Sets the maximum estimated size a pending batch can reach in memory, along with the rejected elements set aside
+     * until their retry. Has no effect unless {@link #elementSize(ToLongFunction)} is also set. Defaults to
+     * {@link Long#MAX_VALUE} (unbounded); a non-positive value also disables the limit.
      *
      * @param maxPendingBytes The maximum pending size, in bytes
      * @return This builder
@@ -160,7 +161,8 @@ public final class BatcherBuilder<T> {
     }
 
     /**
-     * Sets how long to hold off transmissions after a failure. Defaults to {@link BackoffPolicy#none()}.
+     * Sets how long to hold off transmissions after a failure, or only the elements rejected out of a request
+     * accepted in part. Defaults to {@link BackoffPolicy#none()}.
      *
      * @param backoff The backoff policy
      * @return This builder
