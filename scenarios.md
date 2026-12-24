@@ -67,6 +67,8 @@ group holding them: a test added, renamed or removed changes this list too.
 - Triggers an immediate flush right after an event at least as severe as FlushLevel
 - Triggers an immediate flush right after an event exactly at FlushLevel
 - Flushes right after an urgent event even when the queue has no room for anything else
+- Flushes once for the urgent events waiting together, after the last event waiting, and not after the next one
+- Flushes after an urgent event even when the task of a periodic flush already run waits behind it
 - Does not flush for an event less severe than FlushLevel
 - Never flushes on severity alone while FlushLevel is left disabled
 
