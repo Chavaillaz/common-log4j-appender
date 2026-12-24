@@ -33,10 +33,10 @@ import com.chavaillaz.appender.internal.BatcherListener;
  * virtual thread of its own, at most {@link DeliveryOptions#maxConcurrentTransmissions()} at once, the thread
  * accumulating documents (the background thread of {@link AbstractLogDeliveryAppender}, never the application
  * thread) waiting for a slot past that. The documents of a failed transmission are put back at the front of the
- * batch and retried, so that concurrent transmissions may deliver documents out of order, each carrying its own
- * timestamp.
+ * batch and retried, and those rejected out of a transmission accepted in part are retried on their own, holding
+ * nothing else back, so that documents may be delivered out of order, each carrying its own timestamp.
  * <p>
- * The pending batch is capped by {@link DeliveryOptions#maxPendingDocuments()} and
+ * The pending documents are capped by {@link DeliveryOptions#maxPendingDocuments()} and
  * {@link DeliveryOptions#maxPendingBytes()}, a request by {@link DeliveryOptions#maxRequestDocuments()} and
  * {@link DeliveryOptions#maxRequestBytes()}, and documents failing
  * {@link DeliveryOptions#maxConsecutiveFailures()} times in a row are given up on. Every document discarded is
@@ -264,8 +264,8 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      * <p>
      * {@link DeliveryHealth.Status#DOWN} once closed, {@link DeliveryHealth.Status#BACKING_OFF} while the retry
      * backoff holds transmissions off after a failure, and otherwise what the last completed transmission attempt
-     * left: {@link DeliveryHealth.Status#RETRYING} if it failed, {@link DeliveryHealth.Status#UP} if it succeeded
-     * or none was made yet.
+     * left: {@link DeliveryHealth.Status#RETRYING} if it failed, or while rejected documents wait for their retry,
+     * {@link DeliveryHealth.Status#UP} if it succeeded or none was made yet.
      *
      * @return The current health, with the time since documents were last accepted, or since this delivery was
      *         created while none were yet
@@ -321,8 +321,9 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      * It completes with {@link TransmissionResult#success()} when every document was accepted,
      * {@link TransmissionResult#failure(Throwable)} when none was, or
      * {@link TransmissionResult#partialFailure(List, Throwable)} when only some were rejected, a malformed
-     * document in a bulk response for instance, so that only those are retried. An exception thrown, a future
-     * completed exceptionally or with {@code null} all count as a failure.
+     * document in a bulk response for instance, so that only those are retried, without holding back the documents
+     * behind them as a failure does. An exception thrown, a future completed exceptionally or with {@code null} all
+     * count as a failure.
      *
      * @param documents The documents to send, as an unmodifiable list
      * @return A future completed with the outcome of the transmission
