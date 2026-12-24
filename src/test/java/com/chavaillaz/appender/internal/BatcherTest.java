@@ -13,6 +13,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
@@ -653,7 +654,7 @@ class BatcherTest {
 
         @Test
         @DisplayName("Cancels the future of a transmission that timed out")
-        void testTimedOutFutureIsCancelled() throws Exception {
+        void testTimedOutFutureIsCancelled() {
             // given
             var answer = new CompletableFuture<TransmissionResult<String>>();
             Batcher<String> batcher = Batcher.<String>builder()
@@ -663,10 +664,10 @@ class BatcherTest {
 
             // when
             batcher.add(List.of("a"));
-            batcher.awaitPendingTransmissions();
 
-            // then: a client aborting its request on a cancellation is told to
-            assertThat(answer).isCancelled();
+            // then: a client aborting its request on a cancellation is told to, possibly after the failure was
+            // handled on another thread
+            assertThat(answer).failsWithin(5, SECONDS).withThrowableOfType(CancellationException.class);
         }
 
         @Test
