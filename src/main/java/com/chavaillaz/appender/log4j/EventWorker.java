@@ -50,10 +50,10 @@ final class EventWorker {
         void flush();
 
         /**
-         * Whether the given event flushes the batch right after it.
+         * Whether the given event flushes the batch, once no other event waits behind it.
          *
          * @param event The logging event delivered
-         * @return {@code true} if it triggers an immediate flush
+         * @return {@code true} if it triggers a flush
          */
         boolean isUrgent(LogEvent event);
 
@@ -181,7 +181,13 @@ final class EventWorker {
      * The task running a requested flush while the background thread is idle, a single instance so that
      * {@link DiscardOldestEventPolicy} can tell it was evicted.
      */
-    private final Runnable flushTask = this::flushIfRequested;
+    private final Runnable flushTask = this::runFlushTask;
+
+    /**
+     * Whether an urgent event was delivered since the last flush (see {@link Callbacks#isUrgent(LogEvent)}), the
+     * one it triggers being left to what the queue holds behind it. Only used by the background thread.
+     */
+    private boolean urgentFlushPending;
 
     /**
      * Creates a worker, not started.
@@ -205,7 +211,8 @@ final class EventWorker {
      * Starts the background thread, by the thread applying the configuration rather than by the first thread to
      * log, whose thread group and priority it would take, and schedules the periodic flush, sending what would
      * otherwise wait for the next event, however long that takes: a batch under the threshold, documents stacked
-     * while the retry backoff holds transmissions off, or put back by a failed transmission.
+     * while the retry backoff holds transmissions off, or put back by a failed transmission. The documents rejected
+     * out of a transmission accepted in part wait for it whatever events come, unless an urgent one flushes first.
      */
     void start() {
         executor.prestartCoreThread();
@@ -215,9 +222,9 @@ final class EventWorker {
     }
 
     /**
-     * Queues an event for the background thread, which runs its task, then the flush a period requested, or
-     * the one an urgent event triggers (see {@link Callbacks#isUrgent(LogEvent)}). A full queue discards its
-     * oldest event to make room for this one.
+     * Queues an event for the background thread, which runs its task, then the flush a period requested, or,
+     * once nothing else waits in the queue, the one an urgent event triggers (see
+     * {@link Callbacks#isUrgent(LogEvent)}). A full queue discards its oldest event to make room for this one.
      *
      * @param event The logging event, an immutable snapshot
      * @param task  The task delivering it
@@ -270,33 +277,40 @@ final class EventWorker {
     }
 
     /**
-     * Runs the flush {@link #requestFlush()} requested, unless the background thread ran it already.
+     * Runs the flush {@link #requestFlush()} requested, unless the background thread ran it already, or the one an
+     * urgent event delivered since left to this task, queued behind it.
      */
-    private void flushIfRequested() {
+    private void runFlushTask() {
         // Lowered first, so that a flush requested from now on queues a task of its own
         flushTaskQueued.set(false);
-        if (flushRequested.compareAndSet(true, false)) {
-            executeLogDeliveryTask(callbacks::flush);
-        }
+        flushIfDue();
     }
 
     /**
-     * Runs a delivery task on the background thread, then flushes the batch if a periodic flush is waiting
-     * (see {@link #flushRequested}), or if the event it delivered is urgent (see
-     * {@link Callbacks#isUrgent(LogEvent)}), each part failing on its own.
+     * Runs a delivery task on the background thread, then flushes the batch if due (see {@link #flushIfDue()}),
+     * each part failing on its own.
      *
      * @param task  The delivery task to run
      * @param event The logging event it delivers
      */
     private void deliver(Runnable task, LogEvent event) {
         executeLogDeliveryTask(task);
-        // The waiting flush first, which a severity failing to be checked would otherwise hold up for good, a
-        // flush being requested again only once the one waiting ran
-        executeLogDeliveryTask(() -> {
-            if ((flushRequested.get() && flushRequested.compareAndSet(true, false)) || callbacks.isUrgent(event)) {
-                callbacks.flush();
-            }
-        });
+        executeLogDeliveryTask(() -> urgentFlushPending |= callbacks.isUrgent(event));
+        flushIfDue();
+    }
+
+    /**
+     * Flushes the batch if a periodic flush is waiting (see {@link #flushRequested}), or if an urgent event is (see
+     * {@link #urgentFlushPending}) and the queue holds nothing more. Whatever it still holds comes back here once
+     * run: flushing right after each of many urgent events would send them one by one, the background thread waiting
+     * for a free transmission slot each time while the queue fills up behind it.
+     */
+    private void flushIfDue() {
+        boolean requested = flushRequested.get() && flushRequested.compareAndSet(true, false);
+        if (requested || (urgentFlushPending && executor.getQueue().isEmpty())) {
+            urgentFlushPending = false;
+            executeLogDeliveryTask(callbacks::flush);
+        }
     }
 
     /**

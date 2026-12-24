@@ -88,6 +88,42 @@ class ChunkTest {
     }
 
     @Test
+    @DisplayName("Sets the rejected elements apart once others are accepted, or once they were apart already")
+    void testPartitionSetsTheRejectedElementsApart() {
+        // Given
+        Item a = new Item("a");
+        Item b = new Item("b");
+        Chunk<Item> chunk = new Chunk<>(List.of(a, b), List.of());
+
+        // When: one is rejected, then both are, then both are out of a request of rejected elements
+        Chunk<Item> partlyRejected = chunk.partition(List.of(b)).rejected();
+        Chunk<Item> rejected = chunk.partition(List.of(a, b)).rejected();
+        Chunk<Item> rejectedAgain = chunk.apart().partition(List.of(a, b)).rejected();
+
+        // Then: a request accepting nothing may be the sign of an outage, unless it only held rejected elements
+        assertThat(partlyRejected.isApart()).isTrue();
+        assertThat(rejected.isApart()).isFalse();
+        assertThat(rejectedAgain.isApart()).isTrue();
+    }
+
+    @Test
+    @DisplayName("Keeps elements apart, with their failure streaks, once they failed again")
+    void testAfterFailureKeepsElementsApart() {
+        // Given
+        Chunk<String> chunk = new Chunk<>(List.of("a", "b"), List.of(new FailureRun(1, 1)));
+
+        // When
+        Chunk<String> retried = chunk.afterFailure(5).retried();
+        Chunk<String> retriedApart = chunk.apart().afterFailure(5).retried();
+
+        // Then
+        assertThat(retried.isApart()).isFalse();
+        assertThat(retriedApart.isApart()).isTrue();
+        assertThat(retriedApart.elements()).containsExactly("a", "b");
+        assertThat(retriedApart.runs()).containsExactly(new FailureRun(2, 1), new FailureRun(1, 1));
+    }
+
+    @Test
     @DisplayName("Counts one more failure for each element, keeping it for a retry below the limit")
     void testAfterFailureCountsOneMoreFailure() {
         // Given: two elements that failed once, and one that never did

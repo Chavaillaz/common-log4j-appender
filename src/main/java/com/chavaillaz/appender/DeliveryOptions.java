@@ -162,8 +162,9 @@ public final class DeliveryOptions {
 
     /**
      * Time between two periodic flushes, which send the documents nothing else would send: under
-     * {@link #flushThreshold()}, held back by {@link #retryBackoff()}, or put back by a failed transmission.
-     * Defaults to five seconds; at least a millisecond.
+     * {@link #flushThreshold()}, held back by {@link #retryBackoff()}, or put back by a failed transmission. Only a
+     * flush sends a rejected document again, up to this time after its delay is over. Defaults to five seconds; at
+     * least a millisecond.
      *
      * @return The flush interval
      */
@@ -172,8 +173,9 @@ public final class DeliveryOptions {
     }
 
     /**
-     * Minimum severity, compared with {@link Level#isMoreSpecificThan(Level)}, of an event flushing the batch
-     * right after it, so that an occasional severe event is not held back by settings favoring throughput.
+     * Minimum severity, compared with {@link Level#isMoreSpecificThan(Level)}, of an event flushing the batch,
+     * along with the events already queued behind it, so that an occasional severe event is not held back by
+     * settings favoring throughput, while a burst of them shares its requests rather than taking one each.
      * Defaults to {@code null}, disabling it.
      *
      * @return The flush level, or {@code null} if no severity flushes on its own
@@ -195,7 +197,8 @@ public final class DeliveryOptions {
     /**
      * Maximum number of documents the pending batch holds while waiting to be (re)transmitted, the oldest ones
      * being discarded past it while transmissions are held off after a failure. A batch reaching it otherwise is
-     * transmitted, as if it reached {@link #flushThreshold()}. Defaults to {@code 10'000}; at least {@code 1}.
+     * transmitted, as if it reached {@link #flushThreshold()}. The rejected documents set aside until their retry
+     * count too, and are discarded first. Defaults to {@code 10'000}; at least {@code 1}.
      *
      * @return The maximum number of pending documents
      */
@@ -214,7 +217,7 @@ public final class DeliveryOptions {
     }
 
     /**
-     * Maximum estimated size of the pending batch, which it bounds as {@link #maxPendingDocuments()} does by
+     * Maximum estimated size of the pending documents, which it bounds as {@link #maxPendingDocuments()} does by
      * count. Sizes are estimated by
      * {@link com.chavaillaz.appender.log4j.AbstractBatchLogDelivery#estimateDocumentSize(Map)}. Defaults to
      * {@link Long#MAX_VALUE}, unbounded; at least {@code 1}.
@@ -239,8 +242,8 @@ public final class DeliveryOptions {
 
     /**
      * Maximum number of consecutive failed attempts for the same documents before they are discarded, so that a
-     * document the downstream system never accepts does not block everything behind it. Defaults to {@code 5};
-     * at least {@code 1}, {@link Integer#MAX_VALUE} retrying for good in practice.
+     * document the downstream system never accepts is not retried forever. Defaults to {@code 5}; at least
+     * {@code 1}, {@link Integer#MAX_VALUE} retrying for good in practice.
      *
      * @return The maximum number of consecutive failures
      */
@@ -262,7 +265,8 @@ public final class DeliveryOptions {
      * Base delay before retrying after a failed transmission, doubling with each consecutive failure up to
      * {@link #maxRetryBackoff()}, each delay being drawn at random up to that value, so that instances losing
      * the same system do not retry in lockstep. Newly accumulated documents are held back too while it is in
-     * effect. Defaults to one second; {@link Duration#ZERO} disables it, and it cannot be negative.
+     * effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to one
+     * second; {@link Duration#ZERO} disables it, and it cannot be negative.
      *
      * @return The base retry delay
      */

@@ -61,12 +61,15 @@ group holding them: a test added, renamed or removed changes this list too.
 - Keeps flushing periodically once a full queue refused the flush of a period
 - Retries a failed document without batching nor backoff, before any other event comes
 - Retries a failed document once its retry backoff elapsed, before any other event comes
+- Retries a rejected document once its retry backoff elapsed, before any other event comes
 
 **Flush on a severe event**
 
 - Triggers an immediate flush right after an event at least as severe as FlushLevel
 - Triggers an immediate flush right after an event exactly at FlushLevel
 - Flushes right after an urgent event even when the queue has no room for anything else
+- Flushes once for the urgent events waiting together, after the last event waiting, and not after the next one
+- Flushes after an urgent event even when the task of a periodic flush already run waits behind it
 - Does not flush for an event less severe than FlushLevel
 - Never flushes on severity alone while FlushLevel is left disabled
 
@@ -268,8 +271,8 @@ group holding them: a test added, renamed or removed changes this list too.
 
 #### Batching engine
 
-`BatcherTest`, `BatcherFuzzTest`, `PendingBatchTest`, `ChunkTest`, `BoundedTrimTest`, `BackoffPolicyTest`,
-`DurationsTest`, `ThreadFactoriesTest`
+`BatcherTest`, `BatcherFuzzTest`, `PendingBatchTest`, `RejectedElementsTest`, `ChunkTest`, `BoundedTrimTest`,
+`BackoffPolicyTest`, `DurationsTest`, `ThreadFactoriesTest`
 
 **Construction**
 
@@ -316,6 +319,16 @@ group holding them: a test added, renamed or removed changes this list too.
 - Never requeues an element a PartialFailure referenced but the chunk never contained
 - Warns of a rejected element the request never held, such as an equal copy of one it did
 - Does not warn of a request holding an element twice when the transport rejects it once
+- Sends the next batch as soon as it is due, whatever was rejected out of the one before
+- Sends a rejected element again apart from the others, by the first flush once its own delay is over
+- Waits for the delay of a rejected element before sending it again
+- Holds nothing back when a request of rejected elements alone fails altogether
+- Ends the backoff of an earlier failure once a request is accepted in part
+- Holds everything back after a request accepting nothing, even if it names the elements it rejected
+- Gives up on a rejected element at once when a single failure is allowed, and holds nothing back
+- Splits the rejected elements it sends again within the request limits
+- Sends rejected elements a last time when closed, whatever is left of their delay
+- Reports once the elements rejected before a close, and by its last transmission
 - Never loses an element to a malformed PartialFailure, across many randomized trials
 
 **Request and pending size limits**
@@ -329,6 +342,11 @@ group holding them: a test added, renamed or removed changes this list too.
 - Discards the oldest elements once the pending batch weighs more than allowed while held off
 - Discards the oldest elements a failed request puts back past the maximum pending size
 - Never measures an element when no measurement was supplied at all
+- Discards the elements it set aside, oldest first, before those of the batch filling up behind them
+- Discards the elements it set aside first past the maximum pending size as well
+- Sends a batch filling a pending limit along with what is set aside, rather than discarding any of it
+- Discards the oldest of the elements a request rejected when the batch filled up meanwhile
+- Reports together the elements it set aside and those of the batch when it discards both at once
 
 **Close**
 
@@ -344,6 +362,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Waits for the close in progress when closed concurrently, rather than returning before it is over
 - Logs an interrupted wait for the close in progress, as the close itself logs one
 - Reports elements a failed transmission hands back after closing drained the batch
+- Reports elements a transmission accepted in part hands back after closing drained the batch
 - Reports elements submitted after being closed as dropped instead of stacking them for nobody
 - Waits for the listener still notified of a dropped element before returning from close
 - Gives up waiting for a listener stuck on a dropped element once the close timeout elapses
@@ -359,6 +378,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Notifies a discard on the calling thread when its own thread failed to start with an Error
 - Still requeues a failed chunk when the listener notified of that failure throws an Error
 - Still requeues a failed chunk when the backoff policy consulted for it throws an Error
+- Still sets rejected elements aside when the listener and the backoff policy throw an Error
 - Treats a measurement throwing an Error as weightless instead of propagating to the caller
 
 **Threads**
@@ -369,6 +389,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Does not block the calling thread on a transport that completes its future asynchronously
 - Never holds up the client thread completing a transmission with the handling of its result
 - Retries the requests an interrupted dispatch put back in their order, oldest first
+- Retries the rejected elements an interrupted flush put back in their order, oldest first
 - Bounds how many drop notifications a slow listener can have in flight at once
 - Leaves its carrier to other virtual threads while one waits for the pending batch
 
@@ -376,6 +397,8 @@ group holding them: a test added, renamed or removed changes this list too.
 
 - Reports itself retrying after a failed transmission, up once one succeeds, and down once closed
 - Counts the time since its last success from a request accepted in part too
+- Reports itself retrying while rejected elements wait, up once they are accepted
+- Reports itself retrying once rejected elements sent again failed altogether, until the next success
 - Tells the listener how long an accepted transmission took
 - Reports itself backing off while a failure holds transmissions off, whatever succeeded meanwhile
 - Reports its own diagnostics on Log4j2's status channel, not through an application logger
@@ -397,12 +420,23 @@ group holding them: a test added, renamed or removed changes this list too.
 - Slices runs past their end as elements that never failed
 - Reads no streak for an element past the last run
 
+**Rejected elements**
+
+- Hands over the elements whose delay is over, with their streaks, keeping the others
+- Hands over every element, whatever is left of its delay, when asked for all of them
+- Puts elements taken out but never sent back in front of the others, with their streaks
+- Discards the elements set aside first in excess of a count, all of them below zero
+- Discards the elements set aside first until the others fit within a size, all of them below zero
+- Never trims by size elements that weigh nothing, however little room is left
+
 **Requests and their failure streaks**
 
 - Matches the rejected elements by reference, an equal copy rejecting none of them
 - Rejects an element as many times as the chunk holds it, however many times it is reported
 - Hands the rejected elements over with the failure streaks they had
 - Accepts every element when none is rejected
+- Sets the rejected elements apart once others are accepted, or once they were apart already
+- Keeps elements apart, with their failure streaks, once they failed again
 - Counts one more failure for each element, keeping it for a retry below the limit
 - Gives up on the elements reaching the maximum number of consecutive failures
 - Never gives up on an element while the maximum is not positive
@@ -643,6 +677,17 @@ What an application or an implementer has to know, which the README or the Javad
 - **Delivery is at least once.** A request the downstream system processed although its answer failed is retried,
   and its documents delivered twice.
 - **Retried documents are delivered out of order,** each carrying its timestamp.
+- **A rejected document is sent again by a flush only,** the first one once its delay is over, so up to one
+  `FlushInterval` later. Sent along with the next batch instead, it would spend its attempts within milliseconds on
+  a system rejecting what it is given too fast.
+- **Rejected documents keep the health `RETRYING` while they wait for their retry,** although everything else is
+  delivered: the time since the last success tells them from an outage.
+- **Rejected documents are discarded first** once `MaxPendingDocuments` or `MaxPendingBytes` is reached, being the
+  oldest, so that the documents a downstream system never accepts cost none of those it accepts.
+- **A request rejected down to its last document holds everything back,** as an outage does, nothing telling them
+  apart, a malformed document sent alone included: until the first flush after its backoff, or the first document
+  when not batching, unless a request still in flight is accepted before. Only the retry of rejected documents holds
+  nothing back.
 - **A transmission still in flight once closed** is reported as dropped, and may be delivered all the same.
 - **A converter reusing one document for every event.** The events `a`, `b` and `c` went out as `[c, c, c]`, and a
   partial failure rejecting one of them dropped all three. A converter returns a new document for every event.
@@ -680,8 +725,8 @@ What an application or an implementer has to know, which the README or the Javad
 
 The scenarios that can hurt, left for now, with what could be done about them.
 
-- **The health stays `RETRYING` once every failed document was given up on,** until the next success: an
-  instance logging nothing more keeps the alert of the README example firing, with nothing pending. Reading `UP`
+- **The health stays `RETRYING` once every document of a failed request was given up on,** until the next success:
+  an instance logging nothing more keeps the alert of the README example firing, with nothing pending. Reading `UP`
   then would hide an outage that cost every document; a status of its own could tell both apart.
 - **A request rejected whole for one document takes its neighbors with it.** With a downstream system refusing a
   whole request without naming the document at fault, one invalid document among 1,000 cost 159 valid ones, at
@@ -694,7 +739,8 @@ The scenarios that can hurt, left for now, with what could be done about them.
   570,000 to 250,000 events a second when four threads overload it, each eviction taking the lock the worker takes
   events under. A handoff without that lock, for many producers and a single consumer, would keep it.
 - **Status warnings are not throttled.** A fault hitting every document, a size estimate always throwing for
-  instance, logs one warning per document, which `-Dlog4j2.debug` prints.
+  instance, logs one warning per document, and a downstream system rejecting some documents of every request one
+  per request, which `-Dlog4j2.debug` prints.
 - **The size estimate and the JSON of dead letters copy a primitive array into a list of boxed values** to measure
   or write it, taking memory in proportion to the array. A view of the array would not.
 - **An MDC value that is a mutable object is kept by reference:** a document sent, or retried, later carries its

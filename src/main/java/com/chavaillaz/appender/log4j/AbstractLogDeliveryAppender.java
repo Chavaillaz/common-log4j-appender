@@ -51,8 +51,8 @@ import com.chavaillaz.appender.internal.ThreadFactories;
  * reported: a burst discarding events faster than they are reported leaves the next ones only counted, in
  * {@link #getMetrics()}, and logged.
  * <p>
- * An event at least as severe as {@link DeliveryOptions#flushLevel()} flushes the batch right after it, so
- * that it is not held back by settings favoring throughput.
+ * An event at least as severe as {@link DeliveryOptions#flushLevel()} flushes the batch once no other event waits
+ * behind it in the queue, so that it is not held back by settings favoring throughput.
  * <p>
  * The threads of an appender run with its class loader, the one of the concrete plugin, as their context class
  * loader, whatever thread starts it: a converter, or a library it calls, finds through it what it looks up
@@ -162,8 +162,8 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     private final LongAdder discardedEvents = new LongAdder();
 
     /**
-     * The minimum severity of an event flushing the batch right after it, or {@code null} for none, taken from
-     * the delivery options.
+     * The minimum severity of an event flushing the batch, or {@code null} for none, taken from the delivery
+     * options.
      */
     private final @Nullable Level flushLevel;
 
@@ -281,11 +281,11 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * Whether the given event is at least as severe as {@link DeliveryOptions#flushLevel()}, and so flushes
-     * the batch right after it. Always {@code false} while that setting is unset, or for an event without level.
+     * Whether the given event is at least as severe as {@link DeliveryOptions#flushLevel()}, and so flushes the
+     * batch. Always {@code false} while that setting is unset, or for an event without level.
      *
      * @param event The logging event to check
-     * @return {@code true} if this event should trigger an immediate flush
+     * @return {@code true} if this event should trigger a flush
      */
     private boolean isUrgent(LogEvent event) {
         Level eventLevel = event.getLevel();

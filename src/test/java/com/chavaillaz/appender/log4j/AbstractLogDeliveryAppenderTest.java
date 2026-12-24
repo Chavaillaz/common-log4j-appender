@@ -24,6 +24,7 @@ import static org.mockito.Mockito.when;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -38,6 +39,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.Level;
@@ -195,6 +197,16 @@ class AbstractLogDeliveryAppenderTest {
         Field field = AbstractLogDeliveryAppender.class.getDeclaredField("worker");
         field.setAccessible(true);
         return (EventWorker) field.get(appender);
+    }
+
+    /**
+     * Requests a flush from the worker of an appender, as its scheduler does each time a period elapses.
+     */
+    private static void requestPeriodicFlush(AbstractLogDeliveryAppender<?> appender)
+            throws ReflectiveOperationException {
+        Method method = EventWorker.class.getDeclaredMethod("requestFlush");
+        method.setAccessible(true);
+        method.invoke(workerOf(appender));
     }
 
     /**
@@ -574,12 +586,49 @@ class AbstractLogDeliveryAppenderTest {
             appender.stop(1, SECONDS);
         }
 
+        @Test
+        @DisplayName("Retries a rejected document once its retry backoff elapsed, before any other event comes")
+        void testRetriesARejectedDocumentWithoutAnotherEvent() throws Exception {
+            // given: a first request of two documents accepted but for the last one, which then waits on its own for
+            // a retry backoff of up to 100 ms
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(2)
+                    .retryBackoff(Duration.ofMillis(100))
+                    .maxRetryBackoff(Duration.ofMillis(100))
+                    .flushInterval(Duration.ofMillis(200)).build();
+            var delivered = new CountDownLatch(1);
+            var appender = appenderAnsweringItsFirstRequest(configuration, delivered,
+                    documents -> TransmissionResult.partialFailure(List.of(documents.getLast()), null));
+
+            // when: the application falls quiet after these events
+            appender.start();
+            appender.append(realLogEvent("accepted"));
+            appender.append(realLogEvent("last words"));
+
+            // then: no batch taking that document along, the periodic flush alone sends it again
+            assertThat(delivered.await(5, SECONDS)).as("The rejected document should have been retried").isTrue();
+
+            // cleanup
+            appender.stop(1, SECONDS);
+        }
+
         /**
          * An appender whose delivery fails its first request, as during a short outage, and releases the given
          * latch once a later one is accepted.
          */
         private AbstractLogDeliveryAppender<TestLogConfiguration> appenderFailingItsFirstRequest(
                 TestLogConfiguration configuration, CountDownLatch delivered) {
+            return appenderAnsweringItsFirstRequest(configuration, delivered,
+                    documents -> TransmissionResult.failure(new IllegalStateException("Simulated outage")));
+        }
+
+        /**
+         * An appender whose delivery gives its first request the given answer, and releases the given latch once a
+         * later one is accepted.
+         */
+        private AbstractLogDeliveryAppender<TestLogConfiguration> appenderAnsweringItsFirstRequest(
+                TestLogConfiguration configuration, CountDownLatch delivered,
+                Function<List<Map<String, Object>>, TransmissionResult<Map<String, Object>>> firstAnswer) {
             var attempts = new AtomicInteger();
             return new AbstractLogDeliveryAppender<>("appender-name", null, configuration) {
                 @Override
@@ -588,7 +637,7 @@ class AbstractLogDeliveryAppenderTest {
                         @Override
                         protected CompletableFuture<TransmissionResult<Map<String, Object>>> sendBulk(List<Map<String, Object>> documents) {
                             if (attempts.incrementAndGet() == 1) {
-                                return completedFuture(TransmissionResult.failure(new IllegalStateException("Simulated outage")));
+                                return completedFuture(firstAnswer.apply(documents));
                             }
                             delivered.countDown();
                             return completedFuture(TransmissionResult.success());
@@ -681,6 +730,61 @@ class AbstractLogDeliveryAppenderTest {
         }
 
         @Test
+        @DisplayName("Flushes once for the urgent events waiting together, after the last event waiting, and not after the next one")
+        void testUrgentEventsWaitingTogetherShareAFlush() throws Exception {
+            // given: two urgent events and one that is not, queued while a first event holds up the worker, and no
+            // periodic flush due for a long time
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(100)
+                    .flushInterval(Duration.ofSeconds(10))
+                    .flushLevel(Level.WARN).build();
+            var releaseFirstTask = new CountDownLatch(1);
+            var appender = appenderRecordingItsFlushes(configuration, releaseFirstTask);
+            appender.start();
+            appender.append(realLogEvent("first"));
+            awaitEmptyQueue(appender);
+            appender.append(realLogEvent("urgent", Level.ERROR));
+            appender.append(realLogEvent("urgent too", Level.ERROR));
+            appender.append(realLogEvent("last"));
+
+            // when: another event comes once they are flushed, then a stop, which waits for it to be processed
+            releaseFirstTask.countDown();
+            awaitSize(appender.getProcessedMessages(), 5);
+            appender.append(realLogEvent("next"));
+            appender.stop(5, SECONDS);
+
+            // then: a single flush once nothing waits any more, where each urgent event used to have the few
+            // documents before it sent in a request of their own, the worker waiting for a free slot each time
+            assertThat(appender.getProcessedMessages())
+                    .containsExactly("first", "urgent", "urgent too", "last", "flush", "next");
+        }
+
+        @Test
+        @DisplayName("Flushes after an urgent event even when the task of a periodic flush already run waits behind it")
+        void testUrgentEventFlushesDespiteAFlushTaskBehindIt() throws Exception {
+            // given: an urgent event queued while a first event holds up the worker, then the task of a periodic
+            // flush. The worker runs that flush right after the first event, which leaves its task nothing to run
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(100)
+                    .flushInterval(Duration.ofSeconds(10))
+                    .flushLevel(Level.WARN).build();
+            var releaseFirstTask = new CountDownLatch(1);
+            var appender = appenderRecordingItsFlushes(configuration, releaseFirstTask);
+            appender.start();
+            appender.append(realLogEvent("first"));
+            awaitEmptyQueue(appender);
+            appender.append(realLogEvent("urgent", Level.ERROR));
+            requestPeriodicFlush(appender);
+
+            // when: stopped right away, which waits for the queue to be processed
+            releaseFirstTask.countDown();
+            appender.stop(5, SECONDS);
+
+            // then: the urgent event is flushed by that task, rather than by the flush of the next period
+            assertThat(appender.getProcessedMessages()).containsExactly("first", "flush", "urgent", "flush");
+        }
+
+        @Test
         @DisplayName("Does not flush for an event less severe than FlushLevel")
         void testEventBelowFlushLevelDoesNotTriggerFlush() throws Exception {
             // given
@@ -717,6 +821,20 @@ class AbstractLogDeliveryAppenderTest {
             // then: no FlushLevel configured, so not even a FATAL event triggers an immediate flush
             assertThat(appender.getCountTaskExecuted().get()).isEqualTo(1);
             verify(appender.getLogDeliveryHandler(), never()).flush();
+        }
+
+        /**
+         * An appender recording its flushes among the messages it processes, the first one held up until the given
+         * latch is released.
+         */
+        private RecordingBlockingLogDeliveryAppender<TestLogConfiguration> appenderRecordingItsFlushes(
+                TestLogConfiguration configuration, CountDownLatch releaseFirstTask) {
+            var appender = new RecordingBlockingLogDeliveryAppender<>("appender-name", null, configuration, releaseFirstTask);
+            doAnswer(invocation -> {
+                appender.getProcessedMessages().add("flush");
+                return null;
+            }).when(appender.getLogDeliveryHandler()).flush();
+            return appender;
         }
 
     }

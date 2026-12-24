@@ -112,11 +112,13 @@ The flow for a single log event is:
 5. A failed request's documents are put back in front of the batch and retried later instead of lost; a
    failing chunk retries independently of its siblings. Retries are delayed by an exponential backoff with
    jitter (`RetryBackoff`, up to `MaxRetryBackoff`), so a downstream system that is down, overloaded or
-   rate-limiting is not hit again at whatever rate logs happen to arrive. Two safety nets bound how far this
-   can go: while retries are held off, the pending batch never grows past `MaxPendingDocuments` (or
-   `MaxPendingBytes`), its oldest documents being discarded past that point, and documents failing
-   `MaxConsecutiveFailures` times in a row are discarded, so that one the downstream system never accepts is
-   not retried forever.
+   rate-limiting is not hit again at whatever rate logs happen to arrive. When it rejects only some documents
+   of a request, these alone wait for such a delay, set aside until the first flush after it sends them again,
+   in requests of their own, while everything else goes on being sent. Two safety nets bound how far this can
+   go: while retries are held off, the pending batch never grows past `MaxPendingDocuments` (or
+   `MaxPendingBytes`), which count the documents set aside too, the oldest documents being discarded past that
+   point, and documents failing `MaxConsecutiveFailures` times in a row are discarded, so that one the
+   downstream system never accepts is not retried forever.
    Both are reported through a `LogDeliveryListener` if configured (see [Observability](#observability)
    below), so this data loss is never silent.
 
@@ -246,7 +248,8 @@ The documents are handed over as an unmodifiable list. If your client can tell y
 them were rejected (e.g. one malformed document in an otherwise-successful bulk response), return
 `TransmissionResult.partialFailure(rejected, cause)` instead: only the rejected documents (matched back
 against the ones you were given by reference identity, not `equals()`) are retried or eventually
-discarded, while the rest are reported delivered.
+discarded, while the rest are reported delivered. The rejected ones hold nothing else back meanwhile, even when
+rejected again (see step 5 above). Any other request rejected down to its last document is handled as a failure.
 
 To release resources (e.g. an HTTP client), override `close(Duration)`, calling `super.close(timeout)`
 first so the current batch is flushed before they're released. It declares the `IOException` closing a client
@@ -515,8 +518,9 @@ alert or a metrics library, instead of only reacting to listener callbacks:
   last transmission attempt: `UP` once it succeeded, `RETRYING` or `BACKING_OFF` after a failure (documents
   are not necessarily lost yet, being retried at the next opportunity or once the retry backoff elapses),
   and `DOWN` while the appender is not started, and for good if creating its delivery failed, every event then
-  being discarded. It also tells how long ago documents were last accepted, so that an outage lasting too long
-  is told apart from a single failed attempt.
+  being discarded. It is `RETRYING` as well while documents the downstream system rejected wait for their retry,
+  everything else being delivered. It also tells how long ago documents were last accepted, so that an outage
+  lasting too long is told apart from a single failed attempt, or from a few rejected documents.
 - `AbstractLogDeliveryAppender#isBackpressured()` — `true` once the internal queue feeding the background
   thread (bounded by `MaxQueuedEvents`) is full, meaning the very next logging event would evict the oldest
   queued one — an early warning before `onDocumentsDropped` actually fires.
@@ -546,8 +550,8 @@ boolean degraded = switch (health.status()) {
 
 Keep these signals out of the readiness and liveness probes of the application. An outage of the downstream
 system would take every instance out of service at once, for logs it cannot ship, and the status stays
-`RETRYING` after documents were given up on, until the next success: an instance taken out of service logs
-nothing that could bring it back.
+`RETRYING` once the documents of a failed request were given up on, until the next success: an instance taken
+out of service logs nothing that could bring it back.
 
 ## Configuration reference
 
@@ -562,17 +566,17 @@ name, durations in milliseconds, along with `Converter`, the class name of the c
 | `Host`          | Name of the host the application is running on, included in every document. Defaults to what `${hostName}` gives in the configuration of Log4j2, the name of the machine unless the configuration defines it (see [Build and configuration](#4-build-and-configuration)). |
 | `Environment`   | Name of the environment the application is running in, included in every document. Defaults to `local`. |
 | `FlushThreshold`| Number of accumulated documents that triggers a transmission. `1` sends every log individually (no batching). Defaults to `1`, an appender shipping logs over the network normally raising it. |
-| `FlushInterval` | Time between two periodic flushes, so that documents aren't delayed indefinitely under low traffic: a batch under `FlushThreshold`, documents stacked while `RetryBackoff` holds off transmissions, and those a failed transmission put back, all waiting for the next log otherwise. Defaults to `5s`; at least `1ms`. |
-| `FlushLevel` | Minimum severity (e.g. `WARN`) that triggers an immediate flush of the whole current batch right after that event, instead of waiting for `FlushThreshold`/`FlushInterval`. Defaults to unset, disabling this behavior. |
+| `FlushInterval` | Time between two periodic flushes, so that documents aren't delayed indefinitely under low traffic: a batch under `FlushThreshold`, documents stacked while `RetryBackoff` holds off transmissions, and those a failed transmission put back, all waiting for the next log otherwise. Rejected documents are only sent again by a flush, so up to that time after their delay is over (see step 5 above). Defaults to `5s`; at least `1ms`. |
+| `FlushLevel` | Minimum severity (e.g. `WARN`) that triggers an immediate flush of the whole current batch, along with the events already queued behind that one, instead of waiting for `FlushThreshold`/`FlushInterval`: a burst of severe events shares its requests rather than taking one each. Defaults to unset, disabling this behavior. |
 | `MaxConcurrentTransmissions` | Maximum number of requests transmitted at the same time (see step 4 above). Defaults to `4`. |
 | `TransmissionTimeout` | Maximum time a request waits for its answer before it counts as failed: its slot is freed and its documents are retried, an answer coming later being ignored (see [Delivery](#2-delivery)). Kept above the request timeout of the client, whose own failure says more. Defaults to `1min`; `null`, or `0` as an attribute, waits indefinitely. |
-| `MaxPendingDocuments` | Maximum documents a pending batch can hold in memory: reaching it sends the batch as `FlushThreshold` does, and while retries are held off, the oldest are discarded past it (see step 5 above). Independent of `MaxRequestDocuments`. Defaults to `10'000`. |
+| `MaxPendingDocuments` | Maximum documents a pending batch can hold in memory, along with the rejected ones waiting for their retry: reaching it sends the batch as `FlushThreshold` does. Past it, the oldest are discarded, the rejected ones first, then those of the batch while retries are held off (see step 5 above). Independent of `MaxRequestDocuments`. Defaults to `10'000`. |
 | `MaxRequestDocuments` | Maximum documents sent together in a single request; a bigger batch is split into chunks of that size (see step 4 above), each retried independently. Defaults to unbounded (no chunking); set to match a downstream system's per-request limit. |
 | `MaxPendingBytes` | Maximum estimated size a pending batch can hold in memory, which it bounds exactly as `MaxPendingDocuments` does by count. Defaults to unbounded. |
 | `MaxRequestBytes` | Maximum estimated size of a single request; a heavier batch is split into chunks that each stay under it. Usually the limit that actually matters — Elasticsearch and OpenSearch reject a bulk over `http.max_content_length` by payload size, not document count. Defaults to unbounded. |
 | `MaxConsecutiveFailures` | Maximum consecutive failed attempts for the same documents before they are discarded instead of retried again (see step 5 above). Defaults to `5`; `2147483647` retries for good in practice. |
 | `MaxQueuedEvents` | Maximum logging events queued awaiting conversion and batching by the background thread; the oldest is discarded past that to make room for a new one. Defaults to `10'000`. |
-| `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect. Defaults to `1s`; `0` disables it, retrying at the next opportunity. |
+| `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to `1s`; `0` disables it, retrying at the next opportunity. |
 | `MaxRetryBackoff` | Cap the delay above never grows past. Defaults to `30s`. |
 | `CloseTimeout` | Maximum time the delivery waits, while closing, for in-flight transmissions to complete before giving up and reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `null` waits indefinitely. |
 
@@ -608,7 +612,8 @@ to split it further.
 
 - **Shutdown:** stopping the appender stops accepting new logs, waits for already-accepted ones to be
   processed, then flushes and closes the delivery handler, waiting for that final transmission too, so logs
-  emitted just before shutdown aren't lost. Both waits share one budget: the `shutdownTimeout` attribute (in
+  emitted just before shutdown aren't lost. That last flush also sends the rejected documents still waiting for
+  their retry, whatever is left of their delay. Both waits share one budget: the `shutdownTimeout` attribute (in
   milliseconds) of the root `<Configuration>` element of your Log4j2 configuration or, while it is left at
   its default of `0` (also what a reconfiguration passes), `CloseTimeout`. The delivery is closed within
   what the accepted logs left of it, so a downstream system that accepts a connection and then never
@@ -628,11 +633,11 @@ to split it further.
   the future completes exceptionally, or not within `TransmissionTimeout`), the batch is kept and retried later
   instead of lost, up to the
   safety limits above; a `TransmissionResult.partialFailure(...)` keeps and retries only the rejected
-  documents. Delivery is thus at least once: a request the downstream system processed although its answer
-  failed, the client timing out first for instance, is retried, and its documents delivered twice. Any
-  exception thrown while converting or sending a log is reported through Log4j2's `StatusLogger` (visible
-  with `-Dlog4j2.debug`, a `status` attribute on the root `<Configuration>` element, or a
-  `<StatusListener>`) instead of being silently swallowed, in addition to your
+  documents, holding nothing else back. Delivery is thus at least once: a request the downstream system
+  processed although its answer failed, the client timing out first for instance, is retried, and its documents
+  delivered twice. Any exception thrown while converting or sending a log is reported through Log4j2's
+  `StatusLogger` (visible with `-Dlog4j2.debug`, a `status` attribute on the root `<Configuration>` element,
+  or a `<StatusListener>`) instead of being silently swallowed, in addition to your
   `LogDeliveryListener` if configured. Every failed attempt is logged there as a warning with its cause,
   whether returned or thrown, and documents given up on as an error, so an outage shows from its first
   failure rather than once documents start being discarded.
