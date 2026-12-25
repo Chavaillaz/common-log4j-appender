@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.function.ToLongFunction;
@@ -168,36 +169,58 @@ final class PendingBatch<T> {
     }
 
     /**
-     * Splits this batch into chunks within the given request limits, cutting before whichever element would
-     * push a chunk past one of them, and empties it. Meant for a batch swapped out, which no one else holds:
-     * each element is copied once, from the batch into the chunk holding it, and a chunk of its own lets the
-     * elements of a completed transmission go while another is still in flight.
+     * Splits this batch into the requests it makes within the given limits (see {@link #takeRequest(int, long)}), and
+     * empties it.
      *
      * @param maxCount The maximum number of elements per chunk, or a non-positive value for no such limit
      * @param maxBytes The maximum estimated size per chunk, or a non-positive value for no such limit
      * @return The chunks, in order, each with the failure streaks of its elements, none for an empty batch
      */
     List<Chunk<T>> split(int maxCount, long maxBytes) {
-        if (elements.isEmpty()) {
-            return List.of();
+        List<Chunk<T>> chunks = new ArrayList<>();
+        while (!elements.isEmpty()) {
+            chunks.add(takeRequest(maxCount, maxBytes));
         }
-        boolean countLimited = maxCount > 0 && elements.size() > maxCount;
-        // A single element goes out on its own whatever it weighs, so it is not measured
-        boolean byteLimited = sizeOf != null && maxBytes > 0 && maxBytes < Long.MAX_VALUE && elements.size() > 1;
-        List<Integer> chunkSizes = countLimited || byteLimited
-                ? chunkSizes(maxCount, byteLimited ? maxBytes : 0)
-                : List.of(elements.size());
-
-        List<FailureRun> runs = List.copyOf(failedRuns);
-        List<Chunk<T>> chunks = new ArrayList<>(chunkSizes.size());
-        int offset = 0;
-        for (int size : chunkSizes) {
-            chunks.add(new Chunk<>(take(size), FailureRun.slice(runs, offset, offset + size)));
-            offset += size;
-        }
-        failedRuns.clear();
-        bytes = 0;
         return chunks;
+    }
+
+    /**
+     * Takes the oldest elements out of this batch for one request, which ends before whichever element would push it
+     * past one of the given limits. Each element is copied once, from the batch into the chunk holding it, and a chunk
+     * of its own lets the elements of a completed transmission go while another is still in flight.
+     *
+     * @param maxCount The maximum number of elements to take, or a non-positive value for no such limit
+     * @param maxBytes The maximum estimated size to take, or a non-positive value for no such limit
+     * @return The elements taken, in order, with their failure streaks, none for an empty batch
+     */
+    Chunk<T> takeRequest(int maxCount, long maxBytes) {
+        int count = maxCount > 0 ? Math.min(maxCount, elements.size()) : elements.size();
+        ToLongFunction<T> measurement = sizeOf;
+        long requestBytes = 0;
+        // A single element goes out on its own whatever it weighs, so it is not measured
+        boolean byteLimited = measurement != null && maxBytes > 0 && maxBytes < Long.MAX_VALUE && count > 1;
+        if (byteLimited) {
+            int within = 0;
+            for (Iterator<T> iterator = elements.iterator(); within < count; within++) {
+                long size = measurement.applyAsLong(iterator.next());
+                // Never cut before the first element, so that one heavier than the limit goes out alone
+                if (within > 0 && requestBytes + size > maxBytes) {
+                    break;
+                }
+                requestBytes += size;
+            }
+            count = within;
+        }
+
+        Chunk<T> request = new Chunk<>(take(count), FailureRun.slice(List.copyOf(failedRuns), 0, count));
+        forgetFront(count);
+        if (elements.isEmpty()) {
+            // Re-anchored, so that a measurement not perfectly stable cannot drift for the whole lifetime
+            bytes = 0;
+        } else {
+            subtract(byteLimited ? requestBytes : measure(request.elements()));
+        }
+        return request;
     }
 
     /**
@@ -210,38 +233,6 @@ final class PendingBatch<T> {
         failedRuns.clear();
         bytes = 0;
         return remaining;
-    }
-
-    /**
-     * Where to cut this batch into consecutive chunks: before whichever element would push the current chunk
-     * past {@code maxCount} elements or {@code maxBytes} bytes.
-     *
-     * @param maxCount The maximum number of elements per chunk, or a non-positive value for no such limit
-     * @param maxBytes The maximum estimated size per chunk, or a non-positive value for no such limit, only
-     *                 given along with a measurement
-     * @return The number of elements of each chunk, in order
-     */
-    private List<Integer> chunkSizes(int maxCount, long maxBytes) {
-        List<Integer> sizes = new ArrayList<>();
-        int count = 0;
-        long chunkBytes = 0;
-        for (T element : elements) {
-            long size = maxBytes > 0 && sizeOf != null ? sizeOf.applyAsLong(element) : 0;
-            boolean countReached = maxCount > 0 && count >= maxCount;
-            // Never cut before the first element of a chunk, so that one heavier than the limit goes out alone
-            boolean bytesReached = maxBytes > 0 && count > 0 && chunkBytes + size > maxBytes;
-            if (countReached || bytesReached) {
-                sizes.add(count);
-                count = 0;
-                chunkBytes = 0;
-            }
-            count++;
-            chunkBytes += size;
-        }
-        if (count > 0) {
-            sizes.add(count);
-        }
-        return sizes;
     }
 
     /**

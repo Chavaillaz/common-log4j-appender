@@ -13,10 +13,12 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,8 +34,10 @@ import org.apache.logging.log4j.status.StatusLogger;
 import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.chavaillaz.appender.DeliveryHealth;
@@ -1106,10 +1110,13 @@ class BatcherTest {
                     .transport(rejectingPoison(transmitted))
                     .build();
             batcher.add(List.of("a", "poison-1"));
+            batcher.awaitPendingTransmissions();
             batcher.add(List.of("b", "poison-2"));
+            batcher.awaitPendingTransmissions();
 
             // when: a batch reaches the threshold, then another one is flushed under it
             batcher.add(List.of("c", "d"));
+            batcher.awaitPendingTransmissions();
             batcher.add(List.of("e"));
             batcher.flush();
             batcher.awaitPendingTransmissions();
@@ -1468,8 +1475,8 @@ class BatcherTest {
         }
 
         @Test
-        @DisplayName("Measures each element once when splitting a batch, whatever the number of chunks")
-        void testSplittingMeasuresEachElementOnce() throws Exception {
+        @DisplayName("Measures each element once for the request taking it, and the one it is cut before once more")
+        void testRequestMeasuresItsElementsOnce() throws Exception {
             // given: elements measured at 10 bytes each and a 25 byte request limit, so chunks hold two of them
             var measured = new CopyOnWriteArrayList<String>();
             var attempts = new CopyOnWriteArrayList<List<String>>();
@@ -1492,9 +1499,9 @@ class BatcherTest {
             batcher.add(List.of("a", "b", "c", "d", "e"));
             batcher.awaitPendingTransmissions();
 
-            // then: measured on the way in, then once more when split, an element starting a chunk included
+            // then: measured on the way in, then for its request, the last one going out alone whatever it weighs
             assertThat(attempts).containsExactly(List.of("a", "b"), List.of("c", "d"), List.of("e"));
-            assertThat(measured).containsExactly("a", "b", "c", "d", "e", "a", "b", "c", "d", "e");
+            assertThat(measured).containsExactly("a", "b", "c", "d", "e", "a", "b", "c", "c", "d", "e");
         }
 
         @Test
@@ -1747,7 +1754,7 @@ class BatcherTest {
         }
 
         @Test
-        @DisplayName("Discards the oldest of the elements a request rejected when the batch filled up meanwhile")
+        @DisplayName("Discards the oldest of the elements a request rejected when the batch filled up meanwhile, then sends it")
         void testRejectedElementsPastTheLimitAreDiscarded() throws Exception {
             // given: at most three pending elements, two being stacked while a first request waits for its answer
             var answer = new CompletableFuture<TransmissionResult<String>>();
@@ -1756,7 +1763,7 @@ class BatcherTest {
             Batcher<String> batcher = Batcher.<String>builder()
                     .flushThreshold(100)
                     .maxPendingElements(3)
-                    .transport(elements -> answer)
+                    .transport(elements -> elements.contains("a") ? answer : completedFuture(TransmissionResult.success()))
                     .listener(recordingDrops(dropped, reasons))
                     .build();
             batcher.add(List.of("a", "poison-1", "poison-2"));
@@ -1766,10 +1773,10 @@ class BatcherTest {
             answer.complete(TransmissionResult.partialFailure(List.of("poison-1", "poison-2"), null));
             batcher.awaitPendingTransmissions();
 
-            // then
+            // then: the batch, at its limit with the other one, left as soon as that request ended
             assertThat(dropped).containsExactly("poison-1");
             assertThat(reasons).containsExactly("maximum pending elements exceeded");
-            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 0, 0, 1, 1, 1));
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(1, 0, 0, 3, 1, 1));
         }
 
         @Test
@@ -1810,6 +1817,450 @@ class BatcherTest {
             } catch (UnsupportedOperationException e) {
                 return false;
             }
+        }
+
+    }
+
+    @Nested
+    @DisplayName("While every transmission permit is taken")
+    class NoPermitFree {
+
+        private final BlockingQueue<Request> requests = new LinkedBlockingQueue<>();
+        private final List<String> dropped = new CopyOnWriteArrayList<>();
+
+        /**
+         * A request the transport received, answered by the test.
+         */
+        private record Request(List<String> elements, CompletableFuture<TransmissionResult<String>> answer) {
+
+        }
+
+        /**
+         * An engine with a single permit, batching two elements, whose requests go to {@link #requests}.
+         */
+        private BatcherBuilder<String> singlePermit() {
+            return Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxConcurrentTransmissions(1)
+                    .transport(elements -> {
+                        var answer = new CompletableFuture<TransmissionResult<String>>();
+                        requests.add(new Request(elements, answer));
+                        return answer;
+                    })
+                    .listener(recordingDrops(dropped, new CopyOnWriteArrayList<>()));
+        }
+
+        private Request nextRequest() throws InterruptedException {
+            Request request = requests.poll(5, SECONDS);
+            assertThat(request).as("The transport should have received one more request").isNotNull();
+            return request;
+        }
+
+        private Thread addInBackground(Batcher<String> batcher, String... elements) {
+            return Thread.ofPlatform().daemon().start(() -> batcher.add(List.of(elements)));
+        }
+
+        private void assertReturned(Thread thread) throws InterruptedException {
+            thread.join(SECONDS.toMillis(5));
+            assertThat(thread.isAlive()).as("The thread adding elements should have returned").isFalse();
+        }
+
+        @Test
+        @DisplayName("Goes on filling the batch without holding up the thread adding to it, and sends it whole once a permit is free")
+        void testBatchFillsUpUntilAPermitIsFree() throws Exception {
+            // given
+            Batcher<String> batcher = singlePermit().build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+
+            // when: the threshold is reached twice before that request is answered
+            assertReturned(addInBackground(batcher, "c", "d"));
+            assertReturned(addInBackground(batcher, "e", "f"));
+
+            // then: all of it is still pending
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(4, 0, 1, 0, 0, 0));
+
+            // when
+            first.answer().complete(TransmissionResult.success());
+
+            // then: without waiting for one more element, nor for a flush
+            assertThat(nextRequest().elements()).containsExactly("c", "d", "e", "f");
+        }
+
+        @Test
+        @DisplayName("Leaves a batch under its threshold pending once a permit is free")
+        void testBatchUnderItsThresholdStaysPending() throws Exception {
+            // given
+            Batcher<String> batcher = singlePermit().build();
+            batcher.add(List.of("a", "b"));
+            batcher.add(List.of("c"));
+
+            // when
+            nextRequest().answer().complete(TransmissionResult.success());
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(requests).isEmpty();
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(1, 0, 0, 2, 0, 0));
+        }
+
+        @Test
+        @DisplayName("Sends a batch flushed meanwhile once a permit is free, however small, with what came since")
+        void testFlushedBatchLeavesOnceAPermitIsFree() throws Exception {
+            // given
+            Batcher<String> batcher = singlePermit().flushThreshold(10).build();
+            batcher.add(List.of("a"));
+            batcher.flush();
+            Request first = nextRequest();
+
+            // when
+            batcher.add(List.of("b"));
+            batcher.flush();
+            batcher.add(List.of("c"));
+            first.answer().complete(TransmissionResult.success());
+
+            // then
+            Request second = nextRequest();
+            assertThat(second.elements()).containsExactly("b", "c");
+
+            // when: one more element comes, which no flush asked for
+            batcher.add(List.of("d"));
+            second.answer().complete(TransmissionResult.success());
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(requests).isEmpty();
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("Cuts the batch into a request at a time within the request limits, the last one under the threshold too")
+        void testRequestsAreCutOneAtATime() throws Exception {
+            // given
+            Batcher<String> batcher = singlePermit().maxRequestElements(2).build();
+            batcher.add(List.of("a", "b", "c", "d", "e"));
+            Request first = nextRequest();
+            assertThat(first.elements()).containsExactly("a", "b");
+
+            // then: what is left counts as pending until its turn comes
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 0, 1, 0, 0, 0));
+
+            // when
+            first.answer().complete(TransmissionResult.success());
+            Request second = nextRequest();
+            second.answer().complete(TransmissionResult.success());
+
+            // then
+            assertThat(second.elements()).containsExactly("c", "d");
+            assertThat(nextRequest().elements()).containsExactly("e");
+        }
+
+        @ParameterizedTest(name = "of {0} elements, or {1} bytes")
+        @CsvSource({"3, 1000", "1000, 30"})
+        @DisplayName("Holds up the thread filling the batch to a pending limit until it is sent, rather than discarding from it")
+        void testFullBatchHoldsUpTheThreadFillingIt(int maxPendingElements, long maxPendingBytes) throws Exception {
+            // given
+            Batcher<String> batcher = singlePermit()
+                    .maxPendingElements(maxPendingElements)
+                    .elementSize(element -> 10)
+                    .maxPendingBytes(maxPendingBytes)
+                    .build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+            batcher.add(List.of("c", "d"));
+
+            // when
+            Thread adder = addInBackground(batcher, "e");
+            awaitWaiting(List.of(adder));
+
+            // then
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 30, 1, 0, 0, 0));
+
+            // when
+            first.answer().complete(TransmissionResult.success());
+
+            // then
+            assertThat(nextRequest().elements()).containsExactly("c", "d", "e");
+            assertReturned(adder);
+            assertThat(dropped).isEmpty();
+        }
+
+        @ParameterizedTest(name = "of {0} elements, or {1} bytes")
+        @CsvSource({"3, 1000", "1000, 30"})
+        @DisplayName("Sends elements added together that exceed a pending limit on their own, whatever fails before they have a permit")
+        void testElementsPastALimitAreSentRatherThanLeftPending(int maxPendingElements, long maxPendingBytes) throws Exception {
+            // given
+            Batcher<String> batcher = singlePermit()
+                    .maxPendingElements(maxPendingElements)
+                    .elementSize(element -> 10)
+                    .maxPendingBytes(maxPendingBytes)
+                    .build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+
+            // when
+            Thread adder = addInBackground(batcher, "c", "d", "e", "f");
+            awaitWaiting(List.of(adder));
+            first.answer().complete(TransmissionResult.failure(null));
+
+            // then
+            assertThat(nextRequest().elements()).containsExactly("c", "d", "e", "f");
+            assertReturned(adder);
+            assertThat(dropped).isEmpty();
+        }
+
+        @RepeatedTest(10)
+        @DisplayName("Gives each free permit to a thread waiting for one, whose elements came first, rather than to the batch")
+        void testThreadWaitingForAPermitGoesBeforeTheBatch() throws Exception {
+            // given: requests of two elements, and a thread waiting to send more than can be pending
+            Batcher<String> batcher = singlePermit().maxPendingElements(3).maxRequestElements(2).build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+            Thread waiting = addInBackground(batcher, "c", "d", "e", "f");
+            awaitWaiting(List.of(waiting));
+
+            // when: the batch is due as well, another thread filling it past its limit
+            batcher.add(List.of("g", "h"));
+            Thread filling = addInBackground(batcher, "i", "j");
+            awaitWaiting(List.of(filling));
+            first.answer().complete(TransmissionResult.success());
+
+            // then
+            Request second = nextRequest();
+            assertThat(second.elements()).containsExactly("c", "d");
+
+            // when
+            awaitWaiting(List.of(waiting));
+            second.answer().complete(TransmissionResult.success());
+
+            // then
+            Request third = nextRequest();
+            assertThat(third.elements()).containsExactly("e", "f");
+            assertReturned(waiting);
+
+            // when
+            third.answer().complete(TransmissionResult.success());
+
+            // then: the thread filling the batch waited for its turn, rather than discarding from it
+            assertThat(nextRequest().elements()).containsExactly("g", "h");
+            assertReturned(filling);
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(2);
+            assertThat(dropped).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Leaves what follows a flushed batch pending once that batch left with elements exceeding a pending limit")
+        void testBatchFollowingAFlushedOneIsNotDue() throws Exception {
+            // given: a batch flushed while no permit is free, then sent along with more than can be pending
+            Batcher<String> batcher = singlePermit().maxPendingElements(3).build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+            batcher.add(List.of("c"));
+            batcher.flush();
+            Thread adder = addInBackground(batcher, "d", "e", "f", "g");
+            awaitWaiting(List.of(adder));
+            batcher.add(List.of("h"));
+
+            // when
+            first.answer().complete(TransmissionResult.success());
+            Request second = nextRequest();
+            second.answer().complete(TransmissionResult.success());
+            assertReturned(adder);
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(second.elements()).containsExactly("c", "d", "e", "f", "g");
+            assertThat(requests).isEmpty();
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("Holds up the thread filling the batch rather than discarding the rejected elements set aside")
+        void testFullBatchDoesNotDiscardRejectedElements() throws Exception {
+            // given: at most three pending elements, one of them set aside for a minute
+            Batcher<String> batcher = singlePermit().maxPendingElements(3).backoff(consecutiveFailures -> 60_000).build();
+            batcher.add(List.of("a", "poison"));
+            nextRequest().answer().complete(TransmissionResult.partialFailure(List.of("poison"), null));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("b", "c"));
+            Request second = nextRequest();
+
+            // when
+            Thread adder = addInBackground(batcher, "d", "e");
+            awaitWaiting(List.of(adder));
+            second.answer().complete(TransmissionResult.success());
+
+            // then
+            assertThat(nextRequest().elements()).containsExactly("d", "e");
+            assertReturned(adder);
+            assertThat(dropped).isEmpty();
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("Holds up the thread filling the batch while what failed is given another try, rather than discarding from it")
+        void testFullBatchWaitsForTheRetryInFlight() throws Exception {
+            // given: at most three pending elements, and the retry of a failed transmission holding the permit
+            Batcher<String> batcher = singlePermit().maxPendingElements(3).build();
+            batcher.add(List.of("a", "b"));
+            nextRequest().answer().complete(TransmissionResult.failure(null));
+            batcher.awaitPendingTransmissions();
+            batcher.flush();
+            Request retry = nextRequest();
+            batcher.add(List.of("c", "d"));
+
+            // when
+            Thread adder = addInBackground(batcher, "e", "f");
+            awaitWaiting(List.of(adder));
+            retry.answer().complete(TransmissionResult.success());
+
+            // then
+            assertThat(nextRequest().elements()).containsExactly("c", "d", "e", "f");
+            assertReturned(adder);
+            assertThat(dropped).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Leaves the batch to the next flush once the transmission it waits for fails, discarding the oldest past a limit")
+        void testFailureHoldsTheBatchBack() throws Exception {
+            // given: at most three pending elements, no backoff, and a thread waiting for room
+            Batcher<String> batcher = singlePermit().maxPendingElements(3).build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+            Thread adder = addInBackground(batcher, "c", "d", "e");
+            awaitWaiting(List.of(adder));
+
+            // when
+            first.answer().complete(TransmissionResult.failure(null));
+            assertReturned(adder);
+            batcher.awaitPendingTransmissions();
+
+            // then: nothing is sent again at once, over and over until it is given up on
+            assertThat(dropped).containsExactly("a", "b");
+            assertThat(requests).isEmpty();
+
+            // when
+            batcher.flush();
+
+            // then
+            assertThat(nextRequest().elements()).containsExactly("c", "d", "e");
+        }
+
+        @Test
+        @DisplayName("Keeps the elements a thread interrupted while waiting for room added, past a limit included")
+        void testInterruptedThreadLeavesItsElementsPending() throws Exception {
+            // given: at most two pending elements, and a thread waiting with one more
+            Batcher<String> batcher = singlePermit().maxPendingElements(2).build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+            batcher.add(List.of("c"));
+            var interrupted = new AtomicBoolean();
+            var adder = Thread.ofPlatform().daemon().start(() -> {
+                batcher.add(List.of("d", "e"));
+                interrupted.set(Thread.currentThread().isInterrupted());
+            });
+            awaitWaiting(List.of(adder));
+
+            // when: interrupted, as the worker of an appender is when its stop gives up on it
+            adder.interrupt();
+            assertReturned(adder);
+
+            // then: the interruption is kept for the caller, and nothing was discarded, which its thread could report
+            // only once the close that follows returned
+            assertThat(interrupted).isTrue();
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 0, 1, 0, 0, 0));
+
+            // when
+            first.answer().complete(TransmissionResult.success());
+
+            // then
+            assertThat(nextRequest().elements()).containsExactly("c", "d", "e");
+            assertThat(dropped).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Discards the oldest elements once a thread interrupted already fills the batch further past a limit")
+        void testInterruptedThreadDoesNotFillTheBatchWithoutBound() throws Exception {
+            // given: at most two pending elements, and an interrupted thread, which waits for no room
+            Batcher<String> batcher = singlePermit().maxPendingElements(2).build();
+            batcher.add(List.of("a", "b"));
+            nextRequest();
+            Thread.currentThread().interrupt();
+            try {
+                batcher.add(List.of("c"));
+                batcher.add(List.of("d", "e"));
+
+                // when
+                batcher.add(List.of("f"));
+            } finally {
+                assertThat(Thread.interrupted()).isTrue();
+            }
+
+            // then
+            awaitDropped(dropped, 2);
+            assertThat(dropped).containsExactly("c", "d");
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(2);
+        }
+
+        @Test
+        @DisplayName("Sends the batch a thread waits to leave when closed, and lets that thread go")
+        void testCloseSendsTheBatchWaitingForAPermit() throws Exception {
+            // given
+            Batcher<String> batcher = singlePermit().maxPendingElements(3).build();
+            batcher.add(List.of("a", "b"));
+            Request first = nextRequest();
+            Thread adder = addInBackground(batcher, "c", "d", "e");
+            awaitWaiting(List.of(adder));
+
+            // when
+            var closer = Thread.ofPlatform().daemon().start(() -> batcher.close(Duration.ofSeconds(10)));
+            awaitWaiting(List.of(closer));
+            first.answer().complete(TransmissionResult.success());
+            Request second = nextRequest();
+            second.answer().complete(TransmissionResult.success());
+            closer.join(SECONDS.toMillis(5));
+
+            // then
+            assertThat(second.elements()).containsExactly("c", "d", "e");
+            assertThat(closer.isAlive()).as("The close should have returned").isFalse();
+            assertReturned(adder);
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(0, 0, 0, 5, 0, 0));
+        }
+
+        @Test
+        @DisplayName("Sends the rejected elements a flush made due in turn with the batch, those rejected since waiting for the next flush")
+        void testRejectedElementsTakeTurnsWithTheBatch() throws Exception {
+            // given: requests of two elements, and three of them rejected without a delay
+            Batcher<String> batcher = singlePermit().maxRequestElements(2).build();
+            for (String poison : List.of("poison-1", "poison-2", "poison-3")) {
+                batcher.add(List.of("accepted", poison));
+                nextRequest().answer().complete(TransmissionResult.partialFailure(List.of(poison), null));
+                batcher.awaitPendingTransmissions();
+            }
+
+            // when: flushed while a request holds the permit and two more are pending
+            batcher.add(List.of("a", "b", "c", "d", "e", "f"));
+            batcher.flush();
+            var received = new ArrayList<List<String>>();
+            for (int count = 0; count < 5; count++) {
+                Request request = nextRequest();
+                received.add(request.elements());
+                request.answer().complete(request.elements().contains("poison-1")
+                        ? TransmissionResult.failure(null)
+                        : TransmissionResult.success());
+            }
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(received).containsExactly(List.of("a", "b"), List.of("poison-1", "poison-2"),
+                    List.of("c", "d"), List.of("poison-3"), List.of("e", "f"));
+            assertThat(requests).isEmpty();
+
+            // when
+            batcher.flush();
+
+            // then
+            assertThat(nextRequest().elements()).containsExactly("poison-1", "poison-2");
         }
 
     }
@@ -1960,12 +2411,12 @@ class BatcherTest {
         @Test
         @DisplayName("Reports the requests another thread still waits to transmit before the close returns, oldest first")
         void testRequestsAwaitingAPermitAreReportedByTheClose() throws Exception {
-            // given: the single transmission permit held for good by a stuck transmission, and another thread
-            // waiting for it with a batch split into three requests of two elements
+            // given: the single transmission permit held for good by a stuck transmission, and, without batching,
+            // another thread waiting for it with three requests of two elements
             var reports = new CopyOnWriteArrayList<String>();
             var transmitted = new CopyOnWriteArrayList<List<String>>();
             Batcher<String> batcher = Batcher.<String>builder()
-                    .flushThreshold(6)
+                    .flushThreshold(1)
                     .maxRequestElements(2)
                     .maxConcurrentTransmissions(1)
                     .transport(elements -> {
@@ -1980,7 +2431,6 @@ class BatcherTest {
                     })
                     .build();
             batcher.add(List.of("stuck"));
-            batcher.flush();
             var adder = new Thread(() -> batcher.add(List.of("a", "b", "c", "d", "e", "f")), "adder");
             adder.setDaemon(true);
             adder.start();
@@ -2007,13 +2457,13 @@ class BatcherTest {
         @Test
         @DisplayName("Leaves to the close the requests an interrupted thread could not transmit once it drained the batch")
         void testRequestsOfAnInterruptedThreadAreLeftToTheClose() throws Exception {
-            // given: the single transmission permit held for good, another thread waiting for it with a batch,
+            // given: the single transmission permit held for good, another thread waiting for it with a request,
             // and one more element pending, which the close reports first, held up by the listener meanwhile
             var reports = new CopyOnWriteArrayList<String>();
             var batchDrained = new CountDownLatch(1);
             var adderReturned = new CountDownLatch(1);
             Batcher<String> batcher = Batcher.<String>builder()
-                    .flushThreshold(2)
+                    .flushThreshold(1)
                     .maxConcurrentTransmissions(1)
                     .transport(elements -> new CompletableFuture<>())
                     .listener(new BatcherListener<>() {
@@ -2032,7 +2482,6 @@ class BatcherTest {
                     })
                     .build();
             batcher.add(List.of("stuck"));
-            batcher.flush();
             var adder = new Thread(() -> {
                 batcher.add(List.of("a", "b"));
                 adderReturned.countDown();
@@ -2040,10 +2489,13 @@ class BatcherTest {
             adder.setDaemon(true);
             adder.start();
             awaitWaiting(List.of(adder));
+            // An interrupted thread waits for no permit, which leaves its element pending
+            Thread.currentThread().interrupt();
             batcher.add(List.of("x"));
+            assertThat(Thread.interrupted()).isTrue();
 
             // when: the close drained the batch and is yet to take what other threads hold, and the thread
-            // holding a batch is interrupted right then, as the worker of an appender is when its stop gives up
+            // holding a request is interrupted right then, as the worker of an appender is when its stop gives up
             var closer = new Thread(() -> batcher.close(Duration.ofMillis(50)), "closer");
             closer.start();
             assertThat(batchDrained.await(5, SECONDS)).as("The close should be reporting the pending batch").isTrue();
@@ -2051,7 +2503,7 @@ class BatcherTest {
             adder.join(SECONDS.toMillis(10));
             closer.join(SECONDS.toMillis(10));
 
-            // then: its batch is reported once, by the close and before it returns, not by the thread giving it up
+            // then: its request is reported once, by the close and before it returns, not by the thread giving it up
             assertThat(reports).containsExactly(
                     "closer: still pending when closed: [x]",
                     "closer: still pending when closed: [a, b]",
@@ -2959,13 +3411,12 @@ class BatcherTest {
         @Test
         @DisplayName("Retries the requests an interrupted dispatch put back in their order, oldest first")
         void testRequestsPutBackOnInterruptAreRetriedInOrder() throws Exception {
-            // given: the single transmission permit held by a transmission answering once told to, and a batch
-            // split into three requests of two elements
+            // given: no batching, and the single transmission permit held by a transmission answering once told to
             var transmitted = new CopyOnWriteArrayList<List<String>>();
             var answer = new CompletableFuture<TransmissionResult<String>>();
             var attempts = new AtomicInteger();
             Batcher<String> batcher = Batcher.<String>builder()
-                    .flushThreshold(10)
+                    .flushThreshold(1)
                     .maxRequestElements(2)
                     .maxConcurrentTransmissions(1)
                     .transport(elements -> {
@@ -2974,13 +3425,11 @@ class BatcherTest {
                     })
                     .build();
             batcher.add(List.of("held"));
-            batcher.flush();
-            batcher.add(List.of("a", "b", "c", "d", "e", "f"));
 
-            // when: flushed by an interrupted thread, as the worker of an appender whose stop abandons it, every
-            // request being put back untried
+            // when: an interrupted thread, as the worker of an appender whose stop abandons it, adds what makes
+            // three requests of two elements, every one of them being put back untried
             Thread.currentThread().interrupt();
-            batcher.flush();
+            batcher.add(List.of("a", "b", "c", "d", "e", "f"));
             boolean stillInterrupted = Thread.interrupted();
             answer.complete(TransmissionResult.success());
             batcher.awaitPendingTransmissions();
@@ -2996,13 +3445,13 @@ class BatcherTest {
         @Test
         @DisplayName("Retries the rejected elements an interrupted flush put back in their order, oldest first")
         void testRejectedElementsPutBackOnInterruptAreRetriedInOrder() throws Exception {
-            // given: requests of two elements, three rejected elements, and the single transmission permit held by
-            // a transmission answering once told to
+            // given: no batching, requests of two elements, three rejected elements, and the single transmission
+            // permit held by a transmission answering once told to
             var transmitted = new CopyOnWriteArrayList<List<String>>();
             var answer = new CompletableFuture<TransmissionResult<String>>();
             Function<List<String>, CompletableFuture<TransmissionResult<String>>> transport = rejectingPoison(transmitted);
             Batcher<String> batcher = Batcher.<String>builder()
-                    .flushThreshold(2)
+                    .flushThreshold(1)
                     .maxRequestElements(2)
                     .maxConcurrentTransmissions(1)
                     .transport(elements -> elements.contains("held") ? answer : transport.apply(elements))

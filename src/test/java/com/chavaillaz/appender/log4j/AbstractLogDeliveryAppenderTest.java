@@ -754,7 +754,7 @@ class AbstractLogDeliveryAppenderTest {
             appender.stop(5, SECONDS);
 
             // then: a single flush once nothing waits any more, where each urgent event used to have the few
-            // documents before it sent in a request of their own, the worker waiting for a free slot each time
+            // documents before it sent in a request of their own
             assertThat(appender.getProcessedMessages())
                     .containsExactly("first", "urgent", "urgent too", "last", "flush", "next");
         }
@@ -2618,11 +2618,12 @@ class AbstractLogDeliveryAppenderTest {
         @DisplayName("Reports the batch its worker still waited to send before a stop whose budget is spent returns")
         void testStopReportsTheBatchItsWorkerWaitedToSend() throws Exception {
             // given: a downstream system that never answers, its single slot held by a first request, and the
-            // worker waiting for that slot with the next batch in hand
+            // worker waiting for that slot with the next batch, which holds all it can
             var configuration = TestLogConfiguration.builder()
                     .flushThreshold(2)
                     .flushInterval(Duration.ofSeconds(10))
                     .maxConcurrentTransmissions(1)
+                    .maxPendingDocuments(2)
                     .closeTimeout(Duration.ofMillis(100)).build();
             var reported = new CopyOnWriteArrayList<Object>();
             var appender = new AbstractLogDeliveryAppender<>("appender-name", null, configuration) {
@@ -2647,7 +2648,7 @@ class AbstractLogDeliveryAppenderTest {
             }
             long deadlineNanos = System.nanoTime() + SECONDS.toNanos(5);
             while (appender.getMetrics().transmissionsInFlight() != 1 || appender.getMetrics().queuedEvents() != 0
-                    || appender.getMetrics().pendingDocuments() != 0) {
+                    || appender.getMetrics().pendingDocuments() != 2) {
                 assertThat(System.nanoTime()).as("The worker should be waiting for the slot by now").isLessThan(deadlineNanos);
                 sleep(1);
             }

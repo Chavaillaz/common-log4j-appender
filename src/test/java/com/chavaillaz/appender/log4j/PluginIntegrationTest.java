@@ -164,7 +164,7 @@ class PluginIntegrationTest {
     @DisplayName("Delivers every message logged right before the context stops with no shutdownTimeout set")
     void testStopWithoutShutdownTimeoutDeliversEveryLoggedMessage() {
         // given: batching and a slow transport, so a burst logged right before stopping is still queued for
-        // the worker, which waits for a transmission slot
+        // the worker, or pending until a transmission slot is free
         Logger logger = startContext(100, 20);
         for (int i = 0; i < 2_000; i++) {
             logger.info("message {}", i);
