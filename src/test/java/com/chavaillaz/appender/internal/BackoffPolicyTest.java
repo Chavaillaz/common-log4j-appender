@@ -34,6 +34,8 @@ class BackoffPolicyTest {
     void testNonPositiveInitialDelayDisablesBackoff(int initialMillis) {
         BackoffPolicy policy = BackoffPolicy.exponential(Duration.ofMillis(initialMillis), Duration.ofSeconds(30));
 
+        // The one the engine tells from a policy pacing the retries
+        assertThat(policy).isSameAs(BackoffPolicy.NO_DELAY);
         assertThat(policy.delayMillis(1)).isZero();
         assertThat(policy.delayMillis(5)).isZero();
     }

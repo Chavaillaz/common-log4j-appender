@@ -106,7 +106,7 @@ The flow for a single log event is:
    `MaxPendingBytes`) first, or when the periodic flush runs every `FlushInterval`, the batch is due: if
    bigger than `MaxRequestDocuments` (or heavier than `MaxRequestBytes`), it is first split into chunks.
    Each chunk is handed to its own virtual thread, and the background thread resumes accumulating the next
-   batch, never waiting on the network. Up to `MaxConcurrentTransmissions` requests (4 by default) run at
+   batch rather than waiting on the network. Up to `MaxConcurrentTransmissions` requests (4 by default) run at
    the same time, so the downstream system is never overwhelmed. While as many do, their answers set the pace:
    the batch goes on filling up, and is sent as soon as one of them ends, so that a slow system gets bigger
    requests rather than falling behind. The background thread waits for a slot, the events queueing behind it,
@@ -115,7 +115,11 @@ The flow for a single log event is:
 5. A failed request's documents are put back in front of the batch and retried later instead of lost; a
    failing chunk retries independently of its siblings. Retries are delayed by an exponential backoff with
    jitter (`RetryBackoff`, up to `MaxRetryBackoff`), so a downstream system that is down, overloaded or
-   rate-limiting is not hit again at whatever rate logs happen to arrive. When it rejects only some documents
+   rate-limiting is not hit again at whatever rate logs happen to arrive. Once that delay is over, the next
+   flush retries them. A batch that is full by then does not wait for it: its oldest document is sent alone, the
+   background thread waiting a second at most for the answer, and the others follow as soon as it is accepted. As
+   long as such requests fail, the delay before the next one grows up to a second only (or `RetryBackoff`, if
+   longer), since a full batch loses documents until one gets through. When the system rejects only some documents
    of a request, these alone wait for such a delay, set aside until the first flush after it sends them again,
    in requests of their own, while everything else goes on being sent. Two safety nets bound how far this can
    go: while retries are held off, the pending batch never grows past `MaxPendingDocuments` (or
@@ -575,14 +579,14 @@ name, durations in milliseconds, along with `Converter`, the class name of the c
 | `FlushLevel` | Minimum severity (e.g. `WARN`) that triggers an immediate flush of the whole current batch, along with the events already queued behind that one, instead of waiting for `FlushThreshold`/`FlushInterval`: a burst of severe events shares its requests rather than taking one each. Defaults to unset, disabling this behavior. |
 | `MaxConcurrentTransmissions` | Maximum number of requests transmitted at the same time (see step 4 above). Defaults to `4`. |
 | `TransmissionTimeout` | Maximum time a request waits for its answer before it counts as failed: its slot is freed and its documents are retried, an answer coming later being ignored (see [Delivery](#2-delivery)). Kept above the request timeout of the client, whose own failure says more. Defaults to `1min`; `null`, or `0` as an attribute, waits indefinitely. |
-| `MaxPendingDocuments` | Maximum documents a pending batch can hold in memory, along with the rejected ones waiting for their retry: reaching it sends the batch as `FlushThreshold` does. Past it, the oldest are discarded, the rejected ones first, then those of the batch while retries are held off (see step 5 above). Independent of `MaxRequestDocuments`. Defaults to `10'000`. |
+| `MaxPendingDocuments` | Maximum documents a pending batch can hold in memory, along with the rejected ones waiting for their retry: reaching it sends the batch as `FlushThreshold` does, and after a failed request as soon as the delay of `RetryBackoff` is over rather than with the next flush. Past it, the oldest are discarded, the rejected ones first, then those of the batch while retries are held off (see step 5 above). Independent of `MaxRequestDocuments`. Defaults to `10'000`. |
 | `MaxRequestDocuments` | Maximum documents sent together in a single request; a bigger batch is split into chunks of that size (see step 4 above), each retried independently. Defaults to unbounded (no chunking), a request then holding up to `MaxPendingDocuments` documents when the downstream system is slow, or back after an outage. Set it to match its per-request limit, and low enough for it to answer `MaxConcurrentTransmissions` such requests at once within the request timeout of your client: a request timing out is sent again just as big, which a slow system may never catch up with. |
 | `MaxPendingBytes` | Maximum estimated size a pending batch can hold in memory, which it bounds exactly as `MaxPendingDocuments` does by count. Defaults to unbounded. |
 | `MaxRequestBytes` | Maximum estimated size of a single request; a heavier batch is split into chunks that each stay under it. Usually the limit that actually matters — Elasticsearch and OpenSearch reject a bulk over `http.max_content_length` by payload size, not document count. Defaults to unbounded. |
 | `MaxConsecutiveFailures` | Maximum consecutive failed attempts for the same documents before they are discarded instead of retried again (see step 5 above). Defaults to `5`; `2147483647` retries for good in practice. |
 | `MaxQueuedEvents` | Maximum logging events queued awaiting conversion and batching by the background thread; the oldest is discarded past that to make room for a new one. Defaults to `10'000`. |
-| `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to `1s`; `0` disables it, retrying at the next opportunity. |
-| `MaxRetryBackoff` | Cap the delay above never grows past. Defaults to `30s`. |
+| `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to `1s`; `0` disables it, retrying with the next flush, or with the next log when each is sent individually. |
+| `MaxRetryBackoff` | Cap the delay above never grows past, lower for a full batch (see step 5 above). Defaults to `30s`. |
 | `CloseTimeout` | Maximum time the delivery waits, while closing, for in-flight transmissions to complete before giving up and reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `null` waits indefinitely. |
 
 `Application`, `Host` and `Environment` come from `LogConfiguration` itself; everything else is a component

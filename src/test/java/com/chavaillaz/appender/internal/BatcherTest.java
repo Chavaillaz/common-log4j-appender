@@ -1,6 +1,7 @@
 package com.chavaillaz.appender.internal;
 
 import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
@@ -535,6 +536,200 @@ class BatcherTest {
             // then: they are given up on in turn, the accepted one never being
             assertThat(Set.copyOf(dropped)).isEqualTo(Set.of("old-1", "old-2", "old-3", "fresh-2", "fresh-3"));
             assertThat(dropped).hasSize(5);
+        }
+
+        @ParameterizedTest(name = "of {0} elements, or {1} bytes")
+        @CsvSource({"4, 1000", "1000, 40"})
+        @DisplayName("Retries a batch at a pending limit once the backoff is over, its oldest element first, rather than discarding from it")
+        void testFullBatchIsRetriedOnceTheBackoffIsOver(int maxPendingElements, long maxPendingBytes) throws Exception {
+            // given: a batch of four elements at most, whose first request fails, and a transport answering again
+            // from the next one on
+            var attempts = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxPendingElements(maxPendingElements)
+                    .elementSize(element -> 10)
+                    .maxPendingBytes(maxPendingBytes)
+                    .backoff(consecutiveFailures -> 1)
+                    .transport(elements -> {
+                        attempts.add(elements);
+                        return completedFuture(attempts.size() == 1
+                                ? TransmissionResult.failure(null)
+                                : TransmissionResult.success());
+                    })
+                    .listener(recordingDrops(dropped, new CopyOnWriteArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "b"));
+            batcher.awaitPendingTransmissions();
+            awaitBackoffElapsed(batcher);
+
+            // when: past the threshold, but not at its limit yet
+            batcher.add(List.of("c"));
+            batcher.awaitPendingTransmissions();
+
+            // then: the next flush is left to retry, one request failing for every new element otherwise
+            assertThat(attempts).containsExactly(List.of("a", "b"));
+
+            // when: one more element fills the batch, and another one follows
+            batcher.add(List.of("d"));
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("e"));
+
+            // then
+            assertThat(attempts).containsExactly(List.of("a", "b"), List.of("a"), List.of("b", "c", "d"));
+            assertThat(dropped).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Risks only the attempts of the oldest element of a batch at a pending limit while the transport stays down")
+        void testFullBatchRisksItsOldestElementOnly() throws Exception {
+            // given: at most four pending elements, given up on after three failures
+            var attempts = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxPendingElements(4)
+                    .maxConsecutiveFailures(3)
+                    .backoff(consecutiveFailures -> 1)
+                    .transport(elements -> {
+                        attempts.add(elements);
+                        return completedFuture(TransmissionResult.failure(null));
+                    })
+                    .listener(recordingDrops(dropped, new CopyOnWriteArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "b"));
+            batcher.awaitPendingTransmissions();
+
+            // when: one more element each time the backoff is over
+            for (String element : List.of("c", "d", "e", "f")) {
+                awaitBackoffElapsed(batcher);
+                batcher.add(List.of(element));
+                batcher.awaitPendingTransmissions();
+            }
+
+            // then: the first one is given up on, and the second one discarded to make room, as without these attempts
+            assertThat(attempts).containsExactly(List.of("a", "b"), List.of("a"), List.of("a"), List.of("b"));
+            assertThat(dropped).containsExactly("a", "b");
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(4);
+        }
+
+        @Test
+        @DisplayName("Retries a batch at a pending limit at the pace of a backoff over a second although what failed was given up on")
+        void testFullBatchIsRetriedAfterAGiveUp() throws Exception {
+            // given: at most two pending elements, each given up on at its first failure
+            var attempts = new CopyOnWriteArrayList<List<String>>();
+            var attemptNanos = new CopyOnWriteArrayList<Long>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxPendingElements(2)
+                    .maxConsecutiveFailures(1)
+                    .backoff(consecutiveFailures -> 1_100)
+                    .transport(elements -> {
+                        attemptNanos.add(System.nanoTime());
+                        attempts.add(elements);
+                        return completedFuture(TransmissionResult.failure(null));
+                    })
+                    .build();
+            batcher.add(List.of("a", "b"));
+            batcher.awaitPendingTransmissions();
+
+            // when: the batch reaches its limit, then once more after the element tried was given up on
+            batcher.add(List.of("c", "d"));
+            batcher.awaitPendingTransmissions();
+            awaitBackoffElapsed(batcher);
+            batcher.add(List.of("e"));
+            batcher.awaitPendingTransmissions();
+
+            // then: nothing was left to hold the first one off, unlike the second one
+            assertThat(attempts).containsExactly(List.of("a", "b"), List.of("c"), List.of("d"));
+            assertThat(attemptNanos.get(2) - attemptNanos.get(1)).isGreaterThanOrEqualTo(MILLISECONDS.toNanos(1_100));
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(1);
+        }
+
+        @Test
+        @DisplayName("Spaces the retries of a batch at a pending limit out as they fail, up to a second, whichever element each carries")
+        void testRetriesOfAFullBatchAreSpacedOut() throws Exception {
+            // given: at most two pending elements, and a backoff after a second failure in a row only, of an hour
+            var attempts = new CopyOnWriteArrayList<List<String>>();
+            var attemptNanos = new CopyOnWriteArrayList<Long>();
+            var failing = new AtomicBoolean(true);
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxPendingElements(2)
+                    .backoff(consecutiveFailures -> consecutiveFailures > 1 ? 3_600_000 : 0)
+                    .transport(elements -> {
+                        attemptNanos.add(System.nanoTime());
+                        attempts.add(elements);
+                        return completedFuture(failing.get() ? TransmissionResult.failure(null) : TransmissionResult.success());
+                    })
+                    .build();
+
+            // when: the batch fills up twice, its oldest element having failed before, then never
+            for (List<String> elements : List.of(List.of("a", "b"), List.of("c", "d"), List.of("e"))) {
+                batcher.add(elements);
+                batcher.awaitPendingTransmissions();
+            }
+            awaitBackoffElapsed(batcher);
+            failing.set(false);
+            batcher.add(List.of("f"));
+            batcher.awaitPendingTransmissions();
+
+            // then: the first retry holds off none, whatever its element failed before, and the second one the next for
+            // a second, although its element failed once only
+            assertThat(attempts).containsExactly(List.of("a", "b"), List.of("a"), List.of("c"), List.of("d"), List.of("e", "f"));
+            assertThat(attemptNanos.get(3) - attemptNanos.get(2)).isGreaterThanOrEqualTo(SECONDS.toNanos(1));
+
+            // when: the transport fails again
+            failing.set(true);
+            for (List<String> elements : List.of(List.of("g", "h"), List.of("i"), List.of("j"))) {
+                batcher.add(elements);
+                batcher.awaitPendingTransmissions();
+            }
+
+            // then: none is held off, a single one having failed since the transport recovered
+            assertThat(attempts).endsWith(List.of("g", "h"), List.of("g"), List.of("h"));
+        }
+
+        @Test
+        @DisplayName("Waits a second at most for the answer to that oldest element, then leaves the others to the next flush")
+        void testUnansweredRetryDoesNotHoldUpTheBatch() throws Exception {
+            // given: a transport whose first request fails, and whose second one is never answered
+            var attempts = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxPendingElements(4)
+                    .backoff(consecutiveFailures -> 1)
+                    .transport(elements -> {
+                        attempts.add(elements);
+                        return switch (attempts.size()) {
+                            case 1 -> completedFuture(TransmissionResult.failure(null));
+                            case 2 -> new CompletableFuture<>();
+                            default -> completedFuture(TransmissionResult.success());
+                        };
+                    })
+                    .listener(recordingDrops(dropped, new CopyOnWriteArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "b"));
+            batcher.awaitPendingTransmissions();
+            awaitBackoffElapsed(batcher);
+
+            // when: the batch reaches its limit, then exceeds it, before it is flushed
+            Thread adder = Thread.ofPlatform().daemon().start(() -> {
+                batcher.add(List.of("c", "d"));
+                batcher.add(List.of("e", "f"));
+                batcher.flush();
+            });
+            adder.join(SECONDS.toMillis(5));
+
+            // then: a single element was tried, and the flush sent the others
+            assertThat(adder.isAlive()).as("The thread adding elements should have returned").isFalse();
+            awaitDropped(dropped, 1);
+            assertThat(dropped).containsExactly("b");
+            assertThat(attempts).startsWith(List.of("a", "b"), List.of("a"));
+            awaitStatus(batcher, DeliveryHealth.Status.UP);
+            assertThat(attempts).containsExactly(List.of("a", "b"), List.of("a"), List.of("c", "d", "e", "f"));
         }
 
         private static void awaitBackoffElapsed(Batcher<String> batcher) throws InterruptedException {
@@ -2116,6 +2311,34 @@ class BatcherTest {
 
             // then
             assertThat(nextRequest().elements()).containsExactly("c", "d", "e", "f");
+            assertReturned(adder);
+            assertThat(dropped).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Holds up the thread filling the batch once the transport recovered, until it is within the pending limits again")
+        void testFullBatchHoldsUpTheThreadFillingItOnceTheTransportRecovered() throws Exception {
+            // given: requests of one element, the first of which fails, which holds off three elements
+            Batcher<String> batcher = singlePermit()
+                    .maxPendingElements(4)
+                    .maxRequestElements(1)
+                    .backoff(consecutiveFailures -> 1)
+                    .build();
+            batcher.add(List.of("a", "b"));
+            nextRequest().answer().complete(TransmissionResult.failure(null));
+            batcher.awaitPendingTransmissions();
+            TransmissionFailure.awaitBackoffElapsed(batcher);
+            batcher.add(List.of("c"));
+
+            // when: three elements more than the batch has room for, the transport accepting each one again
+            Thread adder = addInBackground(batcher, "d", "e", "f", "g");
+
+            // then
+            for (String element : List.of("a", "b", "c", "d", "e", "f", "g")) {
+                Request request = nextRequest();
+                assertThat(request.elements()).containsExactly(element);
+                request.answer().complete(TransmissionResult.success());
+            }
             assertReturned(adder);
             assertThat(dropped).isEmpty();
         }
