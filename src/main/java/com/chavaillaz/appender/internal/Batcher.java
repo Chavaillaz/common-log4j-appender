@@ -17,7 +17,6 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -341,8 +340,14 @@ public class Batcher<T> {
         long timeoutMillis = timeout != null && timeout.isPositive()
                 ? Math.max(1, Durations.toMillisWithinYear(timeout))
                 : 0;
+        String timeoutThread = builder.transmissionThreadPrefix + "timeout";
         this.transmissions = new Transmission.Context<>(transport, transmissionExecutor, timeoutMillis > 0
-                ? Transmission.newTimeoutScheduler(builder.transmissionThreadPrefix, builder.contextClassLoader)
+                // Its threads have the class loader of the transport too, whose futures they cancel
+                ? new TransmissionTimeouts(timeoutMillis,
+                        ThreadFactories.withContextClassLoader(Thread.ofPlatform().name(timeoutThread).daemon(true)
+                                .inheritInheritableThreadLocals(false).factory(), builder.contextClassLoader),
+                        ThreadFactories.withContextClassLoader(Thread.ofVirtual().name(timeoutThread)
+                                .inheritInheritableThreadLocals(false).factory(), builder.contextClassLoader))
                 : null, timeoutMillis, elementNoun);
         this.notifier = new ListenerNotifier<>(builder.listener, transmissionThreads, elementNoun);
     }
@@ -1407,17 +1412,16 @@ public class Batcher<T> {
             Thread.currentThread().interrupt();
             log.warn("Interrupted while waiting for pending transmissions to complete");
         } finally {
+            TransmissionTimeouts timeouts = transmissions.timeouts();
+            if (timeouts != null) {
+                // Those still in flight keep their timeout, which ends what their transport still does
+                timeouts.close();
+            }
             transmissionExecutor.shutdown();
             // Past it, a drop is notified on the thread dropping its elements, so that the wait misses none
             notifier.awaitDropNotifications(nanosUntilCloseDeadline());
             reportRemainingAsDropped();
             reportOutstandingAsDropped();
-            ScheduledThreadPoolExecutor timeouts = transmissions.timeouts();
-            if (timeouts != null) {
-                // No more transmission to time out, while those still in flight keep their timeout, which ends
-                // what their transport still does, and the thread of the scheduler with the last of them
-                timeouts.shutdown();
-            }
         }
     }
 

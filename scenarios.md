@@ -275,7 +275,7 @@ group holding them: a test added, renamed or removed changes this list too.
 #### Batching engine
 
 `BatcherTest`, `BatcherFuzzTest`, `PendingBatchTest`, `RejectedElementsTest`, `ChunkTest`, `BoundedTrimTest`,
-`BackoffPolicyTest`, `DurationsTest`, `ThreadFactoriesTest`
+`TransmissionTimeoutsTest`, `BackoffPolicyTest`, `DurationsTest`, `ThreadFactoriesTest`
 
 **Construction**
 
@@ -316,6 +316,18 @@ group holding them: a test added, renamed or removed changes this list too.
 - Ignores the answer of a transmission coming after its timeout
 - Leaves a transmission answered in time alone, neither failed nor cancelled once its timeout elapses
 - Still ends what a transport does for a transmission a close gave up on, without handling it again
+- Fails transmissions not answered within their timeout although they hold every carrier thread
+- Runs its timeouts on a daemon platform thread, which the first transmission starts and the close ends
+- Still cancels the future of a transmission a close gave up on once its timeout elapses
+- Leaves no platform thread behind for a transmission a close gave up on, once its transport returned
+- Runs each timeout once it elapsed, in order, except those cancelled before
+- Starts its thread with the first timeout, and ends it once closed with no transport being called
+- Leaves to a virtual thread the timeout of a transmission whose transport returned, once closed
+- Still runs the timeout of a transmission whose transport returned, once closed
+- Runs the timeouts left on its own thread as long as no virtual thread runs
+- Runs the timeout of a transmission that only gets to run once closed
+- Goes on after a timeout that fails, or leaves its thread interrupted
+- Starts its thread with a later timeout when it could not with the first one
 - Waits for the answer for as long as it takes without a timeout, or with one that is not positive
 
 **Partly failed transmissions**
@@ -686,7 +698,8 @@ What an application or an implementer has to know, which the README or the Javad
   client. Converters, deliveries and listeners log through `StatusLogger.getLogger()`, and a configuration keeps
   the loggers of the client away from the appender.
 - **A blocking client waiting inside `synchronized` code pins its carrier thread** on Java 21 to 23. Four such
-  requests kept an unrelated virtual thread from running for 3.9 seconds with two processors.
+  requests kept an unrelated virtual thread from running for 3.9 seconds with two processors. Their timeout frees
+  the carriers, running on a platform thread, but a client ignoring the interruption as well keeps them.
 - **A stop killed by the platform before its report.** What is still pending is reported once the stop budget is
   spent: a budget longer than what the platform grants a stopping process (10 seconds for `docker stop`, 30 for
   Kubernetes) reports nothing during an outage. The default `CloseTimeout` of 5 seconds stays under both for one
