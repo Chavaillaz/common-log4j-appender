@@ -367,6 +367,16 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
     }
 
     /**
+     * Whether a request failed as a whole and none succeeded since, for an appender to leave its retry to the periodic
+     * flush rather than to severe events (see {@link DeliveryOptions#flushLevel()}).
+     *
+     * @return {@code true} while the downstream system is failing
+     */
+    boolean isFailing() {
+        return batcher.isFailing();
+    }
+
+    /**
      * Waits until every transmission dispatched so far has completed, for the tests to wait for them.
      *
      * @throws InterruptedException If the current thread is interrupted while waiting

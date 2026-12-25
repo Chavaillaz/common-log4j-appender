@@ -40,6 +40,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.Level;
@@ -143,6 +144,43 @@ class AbstractLogDeliveryAppenderTest {
             }
             sleep(1);
         }
+    }
+
+    /**
+     * Waits until the metrics of the given appender meet the given condition.
+     */
+    private static void awaitMetrics(AbstractLogDeliveryAppender<?> appender, Predicate<DeliveryMetrics> condition)
+            throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + SECONDS.toNanos(5);
+        while (!condition.test(appender.getMetrics())) {
+            if (System.nanoTime() > deadlineNanos) {
+                throw new AssertionError("Timed out waiting for the expected metrics, got " + appender.getMetrics());
+            }
+            sleep(1);
+        }
+    }
+
+    /**
+     * An appender whose requests are answered at once by the given function, on the thread sending them.
+     */
+    private static AbstractLogDeliveryAppender<TestLogConfiguration> appenderSending(
+            TestLogConfiguration configuration,
+            Function<List<Map<String, Object>>, TransmissionResult<Map<String, Object>>> system) {
+        return new AbstractLogDeliveryAppender<>("appender-name", null, configuration) {
+            @Override
+            protected LogDelivery createLogDeliveryHandler() {
+                return new AbstractBatchLogDelivery<>(configuration) {
+                    @Override
+                    protected CompletableFuture<TransmissionResult<Map<String, Object>>> sendBulk(List<Map<String, Object>> documents) {
+                        return completedFuture(system.apply(documents));
+                    }
+                };
+            }
+        };
+    }
+
+    private static List<Object> messagesOf(List<Map<String, Object>> documents) {
+        return documents.stream().map(document -> document.get("logmessage")).toList();
     }
 
     /**
@@ -782,6 +820,80 @@ class AbstractLogDeliveryAppenderTest {
 
             // then: the urgent event is flushed by that task, rather than by the flush of the next period
             assertThat(appender.getProcessedMessages()).containsExactly("first", "flush", "urgent", "flush");
+        }
+
+        @Test
+        @DisplayName("Leaves an urgent event to the periodic flush after a failed request, until one succeeds again")
+        void testUrgentEventDoesNotRetryAFailedRequest() throws Exception {
+            // given: a downstream system refusing everything at first, no backoff holding anything off, and no
+            // periodic flush due for a long time
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(100)
+                    .flushInterval(Duration.ofSeconds(10))
+                    .flushLevel(Level.WARN).build();
+            var requests = new CopyOnWriteArrayList<List<Object>>();
+            var available = new AtomicBoolean();
+            var appender = appenderSending(configuration, documents -> {
+                requests.add(messagesOf(documents));
+                return available.get() ? TransmissionResult.success() : TransmissionResult.failure(null);
+            });
+            appender.start();
+            appender.append(realLogEvent("a", Level.ERROR));
+            awaitMetrics(appender, metrics -> metrics.failedTransmissions() == 1 && metrics.transmissionsInFlight() == 0);
+
+            // when: two more urgent events come during the outage, which lasts until the worker is done with them and
+            // any request they caused was answered, then a periodic flush once it is over
+            appender.append(realLogEvent("b", Level.ERROR));
+            appender.append(realLogEvent("c", Level.ERROR));
+            ThreadPoolExecutor worker = workerExecutorOf(appender);
+            awaitMetrics(appender, metrics -> worker.getCompletedTaskCount() == 3 && metrics.transmissionsInFlight() == 0);
+            available.set(true);
+            requestPeriodicFlush(appender);
+            awaitMetrics(appender, metrics -> metrics.transmittedDocuments() == 3 && metrics.transmissionsInFlight() == 0);
+
+            // then: they spent none of the attempts of the first one
+            assertThat(requests).containsExactly(List.of("a"), List.of("a", "b", "c"));
+
+            // when
+            appender.append(realLogEvent("d", Level.ERROR));
+            awaitSize(requests, 3);
+
+            // then
+            assertThat(requests.getLast()).containsExactly("d");
+
+            // cleanup
+            appender.stop();
+        }
+
+        @Test
+        @DisplayName("Flushes right after an urgent event while a rejected document waits for its retry")
+        void testUrgentEventFlushesDespiteARejectedDocument() throws Exception {
+            // given: a downstream system rejecting one document of its first request, left to the next flush
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(2)
+                    .flushInterval(Duration.ofSeconds(10))
+                    .flushLevel(Level.WARN).build();
+            var requests = new CopyOnWriteArrayList<List<Object>>();
+            var appender = appenderSending(configuration, documents -> {
+                requests.add(messagesOf(documents));
+                return requests.size() == 1
+                        ? TransmissionResult.partialFailure(List.of(documents.getLast()), null)
+                        : TransmissionResult.success();
+            });
+            appender.start();
+            appender.append(realLogEvent("a"));
+            appender.append(realLogEvent("rejected"));
+            awaitMetrics(appender, metrics -> metrics.failedTransmissions() == 1 && metrics.transmissionsInFlight() == 0);
+
+            // when
+            appender.append(realLogEvent("b", Level.ERROR));
+            awaitMetrics(appender, metrics -> metrics.transmittedDocuments() == 3);
+
+            // then: that flush sent both, the one rejected in a request of its own
+            assertThat(requests).containsExactlyInAnyOrder(List.of("a", "rejected"), List.of("b"), List.of("rejected"));
+
+            // cleanup
+            appender.stop();
         }
 
         @Test

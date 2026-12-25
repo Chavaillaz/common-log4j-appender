@@ -70,6 +70,8 @@ group holding them: a test added, renamed or removed changes this list too.
 - Flushes right after an urgent event even when the queue has no room for anything else
 - Flushes once for the urgent events waiting together, after the last event waiting, and not after the next one
 - Flushes after an urgent event even when the task of a periodic flush already run waits behind it
+- Leaves an urgent event to the periodic flush after a failed request, until one succeeds again
+- Flushes right after an urgent event while a rejected document waits for its retry
 - Does not flush for an event less severe than FlushLevel
 - Never flushes on severity alone while FlushLevel is left disabled
 

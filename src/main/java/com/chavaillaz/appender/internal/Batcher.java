@@ -571,6 +571,17 @@ public class Batcher<T> {
     }
 
     /**
+     * Whether a transmission attempt failed altogether and none succeeded since: a {@link #flush()} then retries what
+     * it put back, which costs one of the {@code maxConsecutiveFailures} attempts while the transport is down. Elements
+     * rejected while others were accepted, waiting for their own retry, do not count, unlike in {@link #health()}.
+     *
+     * @return {@code true} while the transport is failing
+     */
+    public boolean isFailing() {
+        return transmissionFailed;
+    }
+
+    /**
      * Whether transmissions are currently held off by {@link #backoff} after a failure, meaning neither a
      * reached threshold nor a {@link #flush()} triggers one until the delay it decided has elapsed.
      *
