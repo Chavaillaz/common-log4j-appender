@@ -107,8 +107,11 @@ The flow for a single log event is:
    bigger than `MaxRequestDocuments` (or heavier than `MaxRequestBytes`), it is first split into chunks.
    Each chunk is handed to its own virtual thread, and the background thread resumes accumulating the next
    batch, never waiting on the network. Up to `MaxConcurrentTransmissions` requests (4 by default) run at
-   the same time; beyond that, the background thread waits for a slot, so the downstream system is never
-   overwhelmed.
+   the same time, so the downstream system is never overwhelmed. While as many do, their answers set the pace:
+   the batch goes on filling up, and is sent as soon as one of them ends, so that a slow system gets bigger
+   requests rather than falling behind. The background thread waits for a slot, the events queueing behind it,
+   only once the batch has reached `MaxPendingDocuments` (or `MaxPendingBytes`), or for every document with a
+   `FlushThreshold` of `1`, which accumulates nothing.
 5. A failed request's documents are put back in front of the batch and retried later instead of lost; a
    failing chunk retries independently of its siblings. Retries are delayed by an exponential backoff with
    jitter (`RetryBackoff`, up to `MaxRetryBackoff`), so a downstream system that is down, overloaded or
@@ -228,9 +231,10 @@ public class ExampleLogDelivery extends AbstractBatchLogDelivery<ExampleConfigur
 A request not answered within `TransmissionTimeout`, one minute by default, counts as failed: its slot is
 freed and its documents are retried, the thread still inside `sendBulk` is interrupted, and the future it
 returned is cancelled, an answer coming later being ignored. Give your client a shorter request timeout of its
-own, whose failure says more about what happened. With neither, a request never answered holds one of the
-`MaxConcurrentTransmissions` slots until the appender stops, and once such requests hold them all, the pipeline
-stalls, its queue discarding the oldest events meanwhile.
+own, whose failure says more about what happened, yet long enough for the biggest request to be answered (see
+`MaxRequestDocuments` in the [configuration reference](#configuration-reference)). With neither, a request never
+answered holds one of the `MaxConcurrentTransmissions` slots until the appender stops, and once such requests hold
+them all, the pipeline stalls, its queue discarding the oldest events meanwhile.
 
 On Java 21 to 23, a blocking client must not wait inside `synchronized` code, which keeps the virtual thread
 on its carrier thread: with two processors, four requests waiting that way on a slow downstream system keep
@@ -526,7 +530,8 @@ alert or a metrics library, instead of only reacting to listener callbacks:
   queued one — an early warning before `onDocumentsDropped` actually fires.
 - `AbstractLogDeliveryAppender#getQueuedEventCount()` — how many events are currently in that queue, out of
   `MaxQueuedEvents`. The graduated version of the above: exported as a gauge, it shows the queue trending
-  towards full while there is still time to react.
+  towards full while there is still time to react. With a downstream system slower than the logs, the documents
+  pending grow first (see the metrics below).
 - `AbstractLogDeliveryAppender#getMetrics()` — a `DeliveryMetrics` snapshot of the whole pipeline: the events
   queued, the documents pending and their estimated size (under a byte limit), the requests in flight, as
   gauges, and the documents transmitted, the failed attempts and the documents dropped for whatever reason,
@@ -565,13 +570,13 @@ name, durations in milliseconds, along with `Converter`, the class name of the c
 | `Application`   | Name of the application generating the logs, included in every document. Defaults to `unknown`. |
 | `Host`          | Name of the host the application is running on, included in every document. Defaults to what `${hostName}` gives in the configuration of Log4j2, the name of the machine unless the configuration defines it (see [Build and configuration](#4-build-and-configuration)). |
 | `Environment`   | Name of the environment the application is running in, included in every document. Defaults to `local`. |
-| `FlushThreshold`| Number of accumulated documents that triggers a transmission. `1` sends every log individually (no batching). Defaults to `1`, an appender shipping logs over the network normally raising it. |
+| `FlushThreshold`| Number of accumulated documents that triggers a transmission, more being sent together while every slot is taken (see step 4 above). `1` sends every log individually (no batching). Defaults to `1`, an appender shipping logs over the network normally raising it. |
 | `FlushInterval` | Time between two periodic flushes, so that documents aren't delayed indefinitely under low traffic: a batch under `FlushThreshold`, documents stacked while `RetryBackoff` holds off transmissions, and those a failed transmission put back, all waiting for the next log otherwise. Rejected documents are only sent again by a flush, so up to that time after their delay is over (see step 5 above). Defaults to `5s`; at least `1ms`. |
 | `FlushLevel` | Minimum severity (e.g. `WARN`) that triggers an immediate flush of the whole current batch, along with the events already queued behind that one, instead of waiting for `FlushThreshold`/`FlushInterval`: a burst of severe events shares its requests rather than taking one each. Defaults to unset, disabling this behavior. |
 | `MaxConcurrentTransmissions` | Maximum number of requests transmitted at the same time (see step 4 above). Defaults to `4`. |
 | `TransmissionTimeout` | Maximum time a request waits for its answer before it counts as failed: its slot is freed and its documents are retried, an answer coming later being ignored (see [Delivery](#2-delivery)). Kept above the request timeout of the client, whose own failure says more. Defaults to `1min`; `null`, or `0` as an attribute, waits indefinitely. |
 | `MaxPendingDocuments` | Maximum documents a pending batch can hold in memory, along with the rejected ones waiting for their retry: reaching it sends the batch as `FlushThreshold` does. Past it, the oldest are discarded, the rejected ones first, then those of the batch while retries are held off (see step 5 above). Independent of `MaxRequestDocuments`. Defaults to `10'000`. |
-| `MaxRequestDocuments` | Maximum documents sent together in a single request; a bigger batch is split into chunks of that size (see step 4 above), each retried independently. Defaults to unbounded (no chunking); set to match a downstream system's per-request limit. |
+| `MaxRequestDocuments` | Maximum documents sent together in a single request; a bigger batch is split into chunks of that size (see step 4 above), each retried independently. Defaults to unbounded (no chunking), a request then holding up to `MaxPendingDocuments` documents when the downstream system is slow, or back after an outage. Set it to match its per-request limit, and low enough for it to answer `MaxConcurrentTransmissions` such requests at once within the request timeout of your client: a request timing out is sent again just as big, which a slow system may never catch up with. |
 | `MaxPendingBytes` | Maximum estimated size a pending batch can hold in memory, which it bounds exactly as `MaxPendingDocuments` does by count. Defaults to unbounded. |
 | `MaxRequestBytes` | Maximum estimated size of a single request; a heavier batch is split into chunks that each stay under it. Usually the limit that actually matters — Elasticsearch and OpenSearch reject a bulk over `http.max_content_length` by payload size, not document count. Defaults to unbounded. |
 | `MaxConsecutiveFailures` | Maximum consecutive failed attempts for the same documents before they are discarded instead of retried again (see step 5 above). Defaults to `5`; `2147483647` retries for good in practice. |
@@ -607,6 +612,10 @@ adds an action line per document; a compressed or binary payload is smaller than
 never called while both limits are left unbounded, so a delivery that does not use them pays nothing for
 measuring. A document larger than `MaxRequestBytes` on its own is still sent alone, since there is no way
 to split it further.
+
+The requests in flight come on top of what is pending: up to `MaxConcurrentTransmissions` of them, each as big
+as the pending batch can get unless `MaxRequestDocuments` or `MaxRequestBytes` bounds it. The settings above thus
+allow 4 x 50 MiB in flight along with 64 MiB pending.
 
 ## Shutdown and failure handling
 

@@ -302,8 +302,8 @@ final class EventWorker {
     /**
      * Flushes the batch if a periodic flush is waiting (see {@link #flushRequested}), or if an urgent event is (see
      * {@link #urgentFlushPending}) and the queue holds nothing more. Whatever it still holds comes back here once
-     * run: flushing right after each of many urgent events would send them one by one, the background thread waiting
-     * for a free transmission slot each time while the queue fills up behind it.
+     * run: flushing right after each of many urgent events would send them one by one for as long as a transmission
+     * slot is free, each in a request of its own.
      */
     private void flushIfDue() {
         boolean requested = flushRequested.get() && flushRequested.compareAndSet(true, false);

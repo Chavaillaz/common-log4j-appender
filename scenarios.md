@@ -337,7 +337,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Fills a chunk up to the maximum request size exactly, cutting only past it
 - Sends an element larger than the maximum request size on its own rather than never at all
 - Sends elements measured at the largest size apart rather than adding them up past overflow
-- Measures each element once when splitting a batch, whatever the number of chunks
+- Measures each element once for the request taking it, and the one it is cut before once more
 - Sends a batch weighing the maximum pending size exactly, as it sends one past it
 - Discards the oldest elements once the pending batch weighs more than allowed while held off
 - Discards the oldest elements a failed request puts back past the maximum pending size
@@ -345,8 +345,26 @@ group holding them: a test added, renamed or removed changes this list too.
 - Discards the elements it set aside, oldest first, before those of the batch filling up behind them
 - Discards the elements it set aside first past the maximum pending size as well
 - Sends a batch filling a pending limit along with what is set aside, rather than discarding any of it
-- Discards the oldest of the elements a request rejected when the batch filled up meanwhile
+- Discards the oldest of the elements a request rejected when the batch filled up meanwhile, then sends it
 - Reports together the elements it set aside and those of the batch when it discards both at once
+
+**Batching while every transmission permit is taken**
+
+- Goes on filling the batch without holding up the thread adding to it, and sends it whole once a permit is free
+- Leaves a batch under its threshold pending once a permit is free
+- Sends a batch flushed meanwhile once a permit is free, however small, with what came since
+- Cuts the batch into a request at a time within the request limits, the last one under the threshold too
+- Holds up the thread filling the batch to a pending limit until it is sent, rather than discarding from it
+- Sends elements added together that exceed a pending limit on their own, whatever fails before they have a permit
+- Gives each free permit to a thread waiting for one, whose elements came first, rather than to the batch
+- Leaves what follows a flushed batch pending once that batch left with elements exceeding a pending limit
+- Holds up the thread filling the batch rather than discarding the rejected elements set aside
+- Holds up the thread filling the batch while what failed is given another try, rather than discarding from it
+- Leaves the batch to the next flush once the transmission it waits for fails, discarding the oldest past a limit
+- Keeps the elements a thread interrupted while waiting for room added, past a limit included
+- Discards the oldest elements once a thread interrupted already fills the batch further past a limit
+- Sends the batch a thread waits to leave when closed, and lets that thread go
+- Sends the rejected elements a flush made due in turn with the batch, those rejected since waiting for the next flush
 
 **Close**
 
@@ -732,6 +750,11 @@ The scenarios that can hurt, left for now, with what could be done about them.
   whole request without naming the document at fault, one invalid document among 1,000 cost 159 valid ones, at
   `FlushThreshold` 100 and `MaxConsecutiveFailures` 5. Splitting a request failing whole in halves on retry would
   isolate it. Elasticsearch and OpenSearch name the documents at fault, and are not concerned.
+- **A request the client gives up on too early is sent again just as big.** A system able to take 3,000 documents a
+  second, and sent 2,500, was 20 times slower for 4 seconds, behind a client waiting 2 seconds for each answer. It
+  never caught up afterwards: the requests, of thousands of documents by then, went on timing out, and more than
+  40,000 of 55,000 documents were given up on although it had taken them. With a `MaxRequestDocuments` of 500, none
+  timed out. Splitting a request failing whole in halves on retry would find such a limit by itself.
 - **Events logged by the threads of the appender come back to it.** Keeping out of the appender the events its
   worker and transmission threads log would stop the loops of converters, listeners and blocking clients in
   code, not those of a client logging on threads of its own.

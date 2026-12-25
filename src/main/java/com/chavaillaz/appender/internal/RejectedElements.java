@@ -132,8 +132,21 @@ final class RejectedElements<T> {
      * @return The elements to send again, with their failure streaks, none if every delay is still running
      */
     Chunk<T> takeDue(long nowNanos) {
+        return takeDue(nowNanos, 0, 0);
+    }
+
+    /**
+     * Takes out the elements whose delay is over for one request, which ends before whichever of them would push it
+     * past one of the given limits.
+     *
+     * @param nowNanos The current {@link System#nanoTime()} reading
+     * @param maxCount The maximum number of elements to take, or a non-positive value for no such limit
+     * @param maxBytes The maximum estimated size to take, or a non-positive value for no such limit
+     * @return The elements to send again, with their failure streaks, none if every delay is still running
+     */
+    Chunk<T> takeDue(long nowNanos, int maxCount, long maxBytes) {
         // The difference, not the readings, being the only way to order two System.nanoTime() values
-        return take(rejected -> nowNanos - rejected.notBeforeNanos() >= 0);
+        return take(rejected -> nowNanos - rejected.notBeforeNanos() >= 0, maxCount, maxBytes);
     }
 
     /**
@@ -142,7 +155,7 @@ final class RejectedElements<T> {
      * @return The elements, with their failure streaks
      */
     Chunk<T> takeAll() {
-        return take(rejected -> true);
+        return take(rejected -> true, 0, 0);
     }
 
     /**
@@ -187,25 +200,35 @@ final class RejectedElements<T> {
     }
 
     /**
-     * Takes out the elements matching the given condition, keeping the others in their order.
+     * Takes out the elements matching the given condition, until one of them would push what is taken past one of the
+     * given limits, keeping the others in their order.
      *
      * @param condition The condition on the elements to take out
+     * @param maxCount  The maximum number of elements to take, or a non-positive value for no such limit
+     * @param maxBytes  The maximum estimated size to take, or a non-positive value for no such limit
      * @return The elements taken out, with their failure streaks
      */
-    private Chunk<T> take(Predicate<Rejected<T>> condition) {
+    private Chunk<T> take(Predicate<Rejected<T>> condition, int maxCount, long maxBytes) {
         List<T> taken = new ArrayList<>();
         List<FailureRun> runs = new ArrayList<>();
+        long takenBytes = 0;
+        boolean full = false;
         // One full turn of the ring buffer, which puts what it keeps back behind the others, in the same order
         for (int left = elements.size(); left > 0; left--) {
             Rejected<T> rejected = elements.removeFirst();
-            if (condition.test(rejected)) {
+            boolean matching = !full && condition.test(rejected);
+            // Never full before the first element, so that one heavier than the limit goes out alone
+            full = full || (matching && !taken.isEmpty() && ((maxCount > 0 && taken.size() >= maxCount)
+                    || (maxBytes > 0 && takenBytes + rejected.bytes() > maxBytes)));
+            if (matching && !full) {
                 taken.add(rejected.element());
                 FailureRun.append(runs, rejected.streak(), 1);
-                bytes -= rejected.bytes();
+                takenBytes += rejected.bytes();
             } else {
                 elements.addLast(rejected);
             }
         }
+        bytes -= takenBytes;
         return new Chunk<>(taken, runs);
     }
 

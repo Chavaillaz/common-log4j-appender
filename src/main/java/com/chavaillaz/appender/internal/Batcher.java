@@ -21,7 +21,9 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
@@ -40,8 +42,10 @@ import com.chavaillaz.appender.TransmissionResult;
  * <p>
  * Elements are stacked until a threshold is reached, or {@link #flush()} is called, and the batch is then
  * handed to the transport function on a virtual thread of its own, so that a slow transmission never delays
- * the next batch. At most {@code maxConcurrentTransmissions} run at once, the calling thread waiting for one
- * to complete past that.
+ * the next batch. At most {@code maxConcurrentTransmissions} run at once: past that, the batch goes on filling up
+ * and is sent as soon as one of them ends, so that a slow transport gets bigger requests rather than falling
+ * behind. The calling thread waits for one to end only once the batch is at a pending limit, or each time with a
+ * threshold of one, where nothing is accumulated.
  * <p>
  * The transport returns a future, completed right away or later by an asynchronous client, with a
  * {@link TransmissionResult}, handled on a virtual thread rather than on the thread of the client completing
@@ -104,8 +108,8 @@ public class Batcher<T> {
     private static final long NO_DEADLINE = Long.MIN_VALUE;
 
     /**
-     * How long {@link #acquireTransmissionPermit()} waits at a time while no close is in progress, before
-     * looking again whether one began.
+     * How long {@link #acquireTransmissionPermit()} and {@link #awaitRoom()} wait at a time while no close is in
+     * progress, before looking again whether one began.
      */
     private static final long PERMIT_WAIT_SLICE_NANOS = Duration.ofSeconds(1).toNanos();
 
@@ -116,6 +120,13 @@ public class Batcher<T> {
     private static final long MAX_ELEMENT_BYTES = Integer.MAX_VALUE;
 
     private final int flushThreshold;
+
+    /**
+     * Whether elements are sent in batches, which go on filling up while no transmission permit is free, rather than
+     * each on its own as it arrives, a threshold of one having the thread adding it wait for a permit.
+     */
+    private final boolean batching;
+
     private final int maxPendingElements;
     private final int maxRequestElements;
     private final int maxConsecutiveFailures;
@@ -152,6 +163,18 @@ public class Batcher<T> {
     private final RejectedElements<T> setAside;
 
     /**
+     * Whether the pending batch is due however few elements it holds: a flush found no transmission permit free for
+     * it, or the request limits left a rest of it behind. Guarded by {@link #lock}.
+     */
+    private boolean flushDue;
+
+    /**
+     * The {@link System#nanoTime()} reading of the last flush no backoff held off, which made the elements set aside
+     * due whose delay was over by then. Guarded by {@link #lock}.
+     */
+    private long lastFlushNanos = System.nanoTime();
+
+    /**
      * Executor transmitting batches on virtual threads, so that transmission never blocks the thread
      * accumulating the next batch. They take neither the inheritable thread-locals nor the context class loader
      * of the thread starting them, the one closing a web application for instance, which one stuck on an
@@ -181,6 +204,17 @@ public class Batcher<T> {
      * Bounds the number of batches transmitted concurrently to {@link #maxConcurrentTransmissions}.
      */
     private final Semaphore transmissionPermits;
+
+    /**
+     * How many threads wait for a permit to send requests they took out of the batch (see
+     * {@link #acquireTransmissionPermit()}).
+     */
+    private final AtomicInteger waitingForPermit = new AtomicInteger();
+
+    /**
+     * Signalled at the end of each transmission, for {@link #awaitRoom()}.
+     */
+    private final Condition transmissionEnded = lock.newCondition();
 
     /**
      * Elements the transport accepted, for {@link #metrics()}.
@@ -264,6 +298,7 @@ public class Batcher<T> {
                     "maxConcurrentTransmissions must be at least 1, but was " + builder.maxConcurrentTransmissions);
         }
         this.flushThreshold = builder.flushThreshold;
+        this.batching = builder.flushThreshold > 1;
         this.maxPendingElements = builder.maxPendingElements;
         this.maxRequestElements = builder.maxRequestElements;
         this.maxConsecutiveFailures = builder.maxConsecutiveFailures;
@@ -318,8 +353,9 @@ public class Batcher<T> {
      * Accumulates the given elements, triggering a transmission once the batch reaches {@code flushThreshold}
      * or one of its pending limits, unless transmissions are held off after a failure: the batch then waits for
      * the next flush, losing its oldest elements past those limits. A transmission this triggers runs on a
-     * virtual thread of its own, the caller only waiting for one of those in flight to complete past
-     * {@code maxConcurrentTransmissions}.
+     * virtual thread of its own. With {@code maxConcurrentTransmissions} in flight, the batch goes on filling up
+     * instead until one of them ends, which the caller only waits for once it reached one of those limits, or if the
+     * threshold is one.
      *
      * @param elements The elements to accumulate
      * @throws NullPointerException If one of the elements is {@code null}
@@ -338,19 +374,17 @@ public class Batcher<T> {
             // Read under the lock, which close() only takes after raising it (see closed)
             rejected = closed.get();
             if (!rejected) {
+                boolean pastLimit = isPastLimit();
+                long bytesBefore = pending.bytes();
                 pending.append(elements);
                 log.trace("Stacking batch {}/{}", pending.size(), flushThreshold);
-
-                // Due once it reaches the threshold, or fills up to a pending limit, which it would otherwise
-                // meet by discarding its oldest elements however healthy the transport
-                boolean batchDue = !pending.isEmpty() && (pending.size() >= flushThreshold
-                        || filled(pending.size(), setAside.size()) >= maxPendingElements
-                        || (maxPendingBytes > 0 && filled(pending.bytes(), setAside.bytes()) >= maxPendingBytes));
-                // After a failure while batching, the next flush retries rather than every new element
-                boolean heldOff = (flushThreshold > 1 && transmissionFailed) || isBackingOff();
-                if (batchDue && !heldOff) {
-                    due = takeDue();
-                } else {
+                due = sendOrTakeDue(elements.size(), pending.bytes() - bytesBefore);
+                boolean interrupted = batching && !awaitRoom();
+                // Unless closed during that wait, a close still sending what is over the limits, or interrupted, as the
+                // worker of an appender is once its stop gives up on it: the close that follows reports what is left
+                // before it returns, which this thread might not. Past a limit already, it discards all the same, or
+                // a thread interrupted for good would fill the batch without bound
+                if (due == null && !closed.get() && (!interrupted || pastLimit)) {
                     discarded = trimToCount();
                     oversized = trimToBytes();
                 }
@@ -378,6 +412,53 @@ public class Batcher<T> {
         if (due != null) {
             dispatch(due);
         }
+    }
+
+    /**
+     * Sends the pending batch if the elements just added made it due, unless a failure holds it off.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @param added      How many elements were added
+     * @param addedBytes Their estimated size in bytes
+     * @return The chunks left for the calling thread to dispatch, or {@code null} if there are none
+     */
+    private @Nullable List<Chunk<T>> sendOrTakeDue(int added, long addedBytes) {
+        if (!isDue() || isHeldOff()) {
+            return null;
+        }
+        // Not left pending until a permit is free if the limits cannot hold what was added, which would lose its oldest
+        // elements to a failure meanwhile
+        if (batching && added <= maxPendingElements && (maxPendingBytes <= 0 || addedBytes <= maxPendingBytes)) {
+            dispatchDue();
+            return null;
+        }
+        return takeDue();
+    }
+
+    /**
+     * Whether the pending batch is to be sent: once it reaches the threshold, or fills up to a pending limit, which it
+     * would otherwise meet by discarding its oldest elements however healthy the transport, or is due whatever its size
+     * (see {@link #flushDue}).
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @return {@code true} if it is due
+     */
+    private boolean isDue() {
+        return !pending.isEmpty() && (flushDue || pending.size() >= flushThreshold
+                || filled(pending.size(), setAside.size()) >= maxPendingElements
+                || (maxPendingBytes > 0 && filled(pending.bytes(), setAside.bytes()) >= maxPendingBytes));
+    }
+
+    /**
+     * Whether a failure holds off what is due: until its backoff is over and, while batching, until the next flush
+     * retries, or another transmission succeeds, rather than every new element.
+     *
+     * @return {@code true} if only a flush, or none yet, is to send anything
+     */
+    private boolean isHeldOff() {
+        return (batching && transmissionFailed) || isBackingOff();
     }
 
     /**
@@ -520,7 +601,9 @@ public class Batcher<T> {
     /**
      * Sends the pending elements, a batch under its threshold included, and the elements set aside whose delay is
      * over, unless a backoff delay holds transmissions off after a failure. Meant to be called periodically, so that
-     * no element waits for the next one for long, and since nothing else sends again what is set aside.
+     * no element waits for the next one for long, and since nothing else sends again what is set aside. With
+     * {@code maxConcurrentTransmissions} in flight, they are sent as those end, which the caller only waits for if the
+     * threshold is one.
      */
     public void flush() {
         flush(false);
@@ -544,9 +627,17 @@ public class Batcher<T> {
                         pending.size() + setAside.size(), elementNoun);
                 return;
             }
-            due = new ArrayList<>();
             if (!pending.isEmpty()) {
                 log.debug("Sending partial batch of {}/{}", pending.size(), flushThreshold);
+            }
+            if (batching && !force) {
+                flushDue = !pending.isEmpty();
+                lastFlushNanos = System.nanoTime();
+                dispatchDue();
+                return;
+            }
+            due = new ArrayList<>();
+            if (!pending.isEmpty()) {
                 due.addAll(takeDue());
             }
             if (!setAside.isEmpty()) {
@@ -560,11 +651,185 @@ public class Batcher<T> {
     }
 
     /**
-     * Takes the pending batch out to be transmitted, leaving an empty one for the next to accumulate into, and
-     * splits it into the requests it makes, within the request limits (see {@link PendingBatch#split(int, long)}).
-     * Each is registered in {@link #outstanding} before the lock is released: a close then reports those the
-     * thread dispatching them still waits to transmit, on its own thread and before it returns, where that thread
-     * would report them once it stops waiting, possibly after the close returned.
+     * Sends what is due for as long as a transmission permit is free, the pending batch first. While batching, a request
+     * is only taken out once it has a permit: whatever finds none stays pending, where it goes on filling up, counts
+     * against the limits, and waits for a backoff beginning meanwhile, and the end of a transmission sends it. So does
+     * what is due while a thread waits for a permit, which goes first (see {@link #endTransmission(Chunk)}).
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @return {@code true} if it stopped for lack of a permit, {@code false} if nothing is due any more, or if a
+     *         transmission could not be started
+     */
+    private boolean dispatchDue() {
+        while (waitingForPermit.get() == 0 && transmissionPermits.tryAcquire()) {
+            if (!sendNext(false)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Sends the next request due with a transmission permit the calling thread acquired, releasing it if there is none,
+     * or if its transmission could not be started, which puts its elements back.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @param rejectedFirst Whether elements set aside go before the pending batch
+     * @return {@code true} if a request took the permit
+     */
+    private boolean sendNext(boolean rejectedFirst) {
+        boolean sent = false;
+        try {
+            Chunk<T> request = rejectedFirst ? nextRejected() : nextPending();
+            if (request == null) {
+                request = rejectedFirst ? nextPending() : nextRejected();
+            }
+            if (request != null) {
+                outstanding.add(request);
+                sent = transmit(request);
+            }
+            if (request != null && !sent) {
+                outstanding.remove(request);
+                if (request.isApart()) {
+                    setAside.prepend(request, lastFlushNanos);
+                } else {
+                    pending.prepend(request);
+                }
+            }
+        } finally {
+            if (!sent) {
+                transmissionPermits.release();
+            }
+        }
+        return sent;
+    }
+
+    /**
+     * Takes one request out of the pending batch if it is due, within the request limits.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @return The chunk to send, or {@code null} if the batch is not due
+     */
+    private @Nullable Chunk<T> nextPending() {
+        if (!isDue()) {
+            return null;
+        }
+        Chunk<T> request = pending.takeRequest(maxRequestElements, maxRequestBytes);
+        // The rest of a batch that was due is due as well, however small
+        flushDue = !pending.isEmpty();
+        if (!flushDue) {
+            pending = newPendingBatch();
+        }
+        return request;
+    }
+
+    /**
+     * Takes one request out of the elements set aside that the last flush made due, within the request limits. Those
+     * rejected since wait for the next one, or an element rejected without a delay would be sent again and again.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @return The chunk to send, or {@code null} if none is due
+     */
+    private @Nullable Chunk<T> nextRejected() {
+        if (setAside.isEmpty()) {
+            return null;
+        }
+        Chunk<T> request = setAside.takeDue(lastFlushNanos, maxRequestElements, maxRequestBytes);
+        return request.size() > 0 ? request.apart() : null;
+    }
+
+    /**
+     * Waits for the end of a transmission while every permit is taken, or about to be by a thread waiting for one, and
+     * the pending batch, due, is at one of its limits, what is set aside included, rather than discarding the oldest
+     * elements of a transport that is only slow, or that is given another try after a failure. A close or an
+     * interruption ends the wait.
+     * <p>
+     * Must be called while holding {@link #lock}, released during the wait.
+     *
+     * @return {@code false} if the wait was interrupted
+     */
+    private boolean awaitRoom() {
+        try {
+            while (isDue() && isAtLimit() && !closed.get()) {
+                if (waitingForPermit.get() > 0 || transmissionPermits.availablePermits() == 0) {
+                    if (transmissionEnded.awaitNanos(PERMIT_WAIT_SLICE_NANOS) <= 0) {
+                        log.debug("Still waiting for a transmission to end, with {} pending {}(s)",
+                                pending.size() + setAside.size(), elementNoun);
+                    }
+                } else if (isHeldOff() || !dispatchDue()) {
+                    break;
+                }
+            }
+            return true;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    /**
+     * Whether one more element would have the oldest ones discarded.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @return {@code true} if what is pending, what is set aside included, reached one of the pending limits
+     */
+    private boolean isAtLimit() {
+        return pending.size() + setAside.size() >= maxPendingElements
+                || (maxPendingBytes > 0 && pending.bytes() + setAside.bytes() >= maxPendingBytes);
+    }
+
+    /**
+     * Whether a thread waiting in {@link #awaitRoom()}, or interrupted there, left more than the pending limits allow.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @return {@code true} if what is pending, what is set aside included, is past one of the pending limits
+     */
+    private boolean isPastLimit() {
+        return pending.size() + setAside.size() > maxPendingElements
+                || (maxPendingBytes > 0 && pending.bytes() + setAside.bytes() > maxPendingBytes);
+    }
+
+    /**
+     * Ends a transmission: its permit goes to the next request due, a rejected one after one of the pending batch and
+     * the other way round, so that neither kind waits for the other to run dry, or is released if there is none. It is
+     * released as well for a thread already waiting for one, whose requests were taken out before what is pending came
+     * (see {@link #takeDue()}), and would otherwise wait for as long as the batch fills up again.
+     *
+     * @param chunk The chunk that was transmitted
+     */
+    private void endTransmission(Chunk<T> chunk) {
+        if (!batching) {
+            transmissionPermits.release();
+            return;
+        }
+        lock.lock();
+        try {
+            if (closed.get() || isHeldOff() || waitingForPermit.get() > 0) {
+                transmissionPermits.release();
+            } else if (sendNext(!chunk.isApart())) {
+                // Its success may have ended what held off the others
+                dispatchDue();
+            }
+            transmissionEnded.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Takes the whole pending batch out for a calling thread to wait for the permits it needs, rather than one request
+     * once it has a permit (see {@link #nextPending()}): with a threshold of one, for more elements at once than the
+     * pending limits hold, and when closing. It leaves an empty batch for the next to accumulate into, and splits this
+     * one into the requests it makes, within the request limits (see {@link PendingBatch#split(int, long)}). Each is
+     * registered in {@link #outstanding} before the lock is released: a close then reports those the thread
+     * dispatching them still waits to transmit, on its own thread and before it returns, where that thread would
+     * report them once it stops waiting, possibly after the close returned.
      * <p>
      * Must be called while holding {@link #lock}.
      *
@@ -573,6 +838,7 @@ public class Batcher<T> {
     private List<Chunk<T>> takeDue() {
         PendingBatch<T> due = pending;
         pending = newPendingBatch();
+        flushDue = false;
         List<Chunk<T>> chunks = due.split(maxRequestElements, maxRequestBytes);
         outstanding.addAll(chunks);
         return chunks;
@@ -731,6 +997,20 @@ public class Batcher<T> {
             return false;
         }
 
+        if (transmit(chunk)) {
+            return true;
+        }
+        transmissionPermits.release();
+        return false;
+    }
+
+    /**
+     * Starts the transmission of a chunk, whose permit the calling thread holds, on a virtual thread of its own.
+     *
+     * @param chunk The chunk to transmit
+     * @return {@code true} if its transmission started, {@code false} if it is still to be put back
+     */
+    private boolean transmit(Chunk<T> chunk) {
         // Before its transmission starts, so that a close reports its elements as possibly delivered. One that
         // reported the chunk already shut the executor down first, and nothing is transmitted on top of its report
         chunk.dispatched(true);
@@ -741,7 +1021,6 @@ public class Batcher<T> {
         } catch (Throwable e) {
             // Throwable: an Error starting the thread, the memory running out say, would keep the permit for
             // good, a few of them wedging every later dispatch, and lose the chunks still to dispatch
-            transmissionPermits.release();
             chunk.dispatched(false);
             if (!(e instanceof RejectedExecutionException)) {
                 log.warn("Unable to start the transmission of {} {}(s), putting them back", chunk.size(), elementNoun, e);
@@ -758,15 +1037,20 @@ public class Batcher<T> {
      * @return {@code true} if a permit was acquired, {@code false} if none was free by the close deadline
      */
     private boolean acquireTransmissionPermit() throws InterruptedException {
-        while (true) {
-            long deadline = closeDeadlineNanos;
-            if (deadline != NO_DEADLINE) {
-                // Still tried once the budget is spent: a zero wait does not wait, but takes a free permit
-                return transmissionPermits.tryAcquire(Math.max(0, deadline - System.nanoTime()), NANOSECONDS);
+        waitingForPermit.incrementAndGet();
+        try {
+            while (true) {
+                long deadline = closeDeadlineNanos;
+                if (deadline != NO_DEADLINE) {
+                    // Still tried once the budget is spent: a zero wait does not wait, but takes a free permit
+                    return transmissionPermits.tryAcquire(Math.max(0, deadline - System.nanoTime()), NANOSECONDS);
+                }
+                if (transmissionPermits.tryAcquire(PERMIT_WAIT_SLICE_NANOS, NANOSECONDS)) {
+                    return true;
+                }
             }
-            if (transmissionPermits.tryAcquire(PERMIT_WAIT_SLICE_NANOS, NANOSECONDS)) {
-                return true;
-            }
+        } finally {
+            waitingForPermit.decrementAndGet();
         }
     }
 
@@ -797,7 +1081,7 @@ public class Batcher<T> {
                     chunk.size(), elementNoun, e);
             onTransmissionFailure(chunk, true, e);
         } finally {
-            transmissionPermits.release();
+            endTransmission(chunk);
         }
     }
 

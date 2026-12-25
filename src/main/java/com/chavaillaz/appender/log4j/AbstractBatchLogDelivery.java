@@ -30,11 +30,12 @@ import com.chavaillaz.appender.internal.BatcherListener;
  * {@link #sendBulk(List)}.
  * <p>
  * A batch due (its threshold or a pending limit reached, or {@link #flush()} called) is transmitted on a
- * virtual thread of its own, at most {@link DeliveryOptions#maxConcurrentTransmissions()} at once, the thread
- * accumulating documents (the background thread of {@link AbstractLogDeliveryAppender}, never the application
- * thread) waiting for a slot past that. The documents of a failed transmission are put back at the front of the
- * batch and retried, and those rejected out of a transmission accepted in part are retried on their own, holding
- * nothing else back, so that documents may be delivered out of order, each carrying its own timestamp.
+ * virtual thread of its own, at most {@link DeliveryOptions#maxConcurrentTransmissions()} at once. While there are
+ * as many, it goes on filling up until one of them ends, the thread accumulating documents (the background thread of
+ * {@link AbstractLogDeliveryAppender}, never the application thread) waiting for that only once a pending limit is
+ * reached, or for every document with a threshold of one. The documents of a failed transmission are put back at the
+ * front of the batch and retried, and those rejected out of a transmission accepted in part are retried on their own,
+ * holding nothing else back, so that documents may be delivered out of order, each carrying its own timestamp.
  * <p>
  * The pending documents are capped by {@link DeliveryOptions#maxPendingDocuments()} and
  * {@link DeliveryOptions#maxPendingBytes()}, a request by {@link DeliveryOptions#maxRequestDocuments()} and
@@ -309,9 +310,10 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      * A transmission not answered within {@link DeliveryOptions#transmissionTimeout()} counts as failed: its slot
      * is freed and its documents are retried, the thread still inside this method is interrupted, and the future
      * it returned is cancelled, an answer coming later being ignored. Give the client a shorter timeout of its
-     * own, whose failure says more. Without either, a request never answered holds one of the
+     * own, whose failure says more, yet long enough for the biggest request to be answered (see
+     * {@link DeliveryOptions#maxRequestDocuments()}). Without either, a request never answered holds one of the
      * {@link DeliveryOptions#maxConcurrentTransmissions()} slots until this delivery closes, and once such
-     * requests hold them all, the next batch waits for a slot until then.
+     * requests hold them all, nothing more is sent until then.
      * <p>
      * On Java 21 to 23, a blocking client must not wait while holding a monitor, inside {@code synchronized}
      * code: the virtual thread then keeps its carrier, and requests waiting on a slow downstream system keep

@@ -14,10 +14,12 @@ import java.util.SplittableRandom;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
+import java.util.function.IntPredicate;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.Logger;
@@ -49,8 +51,8 @@ import com.chavaillaz.appender.TransmissionResult;
  * <p>
  * The answers are drawn from a seed, which every failure gives: {@code -DloadTest.seed} replays them, though not
  * the way the threads interleaved. What a test expects does not depend on how fast the machine runs it: the
- * threads logging to an appender wait for the events it discarded to be reported, and the system holds its
- * answers until the first one is.
+ * documents sent to a delivery wait for room in its pending batch, the threads logging to an appender wait for the
+ * events it discarded to be reported, and the system holds its answers until the first one is.
  */
 @DisplayName("Under load")
 class LoadTest {
@@ -92,8 +94,8 @@ class LoadTest {
             var ledger = new Ledger();
             var delivery = new StrugglingDelivery(configuration().build(), new StrugglingSystem(ledger, seed, 0), ledger);
 
-            // when: sent one by one, as the background thread of an appender does
-            List<String> messages = sendAll(delivery);
+            // when: sent one by one, no faster than the system takes them
+            List<String> messages = sendWhile(delivery, sent -> sent < DOCUMENTS, () -> flushForRoom(delivery));
             delivery.close();
 
             // then
@@ -106,14 +108,18 @@ class LoadTest {
         @Test
         @DisplayName("Reports every document a downstream system never answering holds once closed")
         void testEveryDocumentIsAccountedForWhenRequestsAreNeverAnswered() throws Exception {
-            // given: one request in 200 never answered, so that every transmission slot is soon held for good
+            // given: one request in 20 never answered, so that every transmission slot is soon held for good
             var ledger = new Ledger();
             var configuration = configuration().closeTimeout(Duration.ofSeconds(1)).build();
-            var delivery = new StrugglingDelivery(configuration, new StrugglingSystem(ledger, seed, 200), ledger);
+            var delivery = new StrugglingDelivery(configuration, new StrugglingSystem(ledger, seed, 20), ledger);
 
-            // when: sent from a thread of its own, which waits for a free slot for as long as the delivery is open
+            // when: sent from a thread of its own until one is refused, which by then waits for a free slot, the
+            // pending batch being full, for as long as the delivery is open
+            var sending = new AtomicBoolean(true);
+            ledger.whenFirstDropped("submitted after close", () -> sending.set(false));
             var messages = new CompletableFuture<List<String>>();
-            Thread sender = Thread.ofPlatform().start(() -> messages.complete(sendAll(delivery)));
+            Thread sender = Thread.ofPlatform()
+                    .start(() -> messages.complete(sendWhile(delivery, sent -> sending.get(), delivery::flush)));
             awaitEverySlotHeld(delivery);
             long start = System.nanoTime();
             delivery.close();
@@ -129,21 +135,36 @@ class LoadTest {
         }
 
         /**
-         * Sends {@link #DOCUMENTS} documents one by one, flushing every 500 as the periodic flush would.
+         * Sends documents one by one, as the background thread of an appender does.
          *
+         * @param more  Whether to send one more document, given how many were sent
+         * @param flush What to do every 500 documents, as the periodic flush would
          * @return The message of each document sent
          */
-        private static List<String> sendAll(LogDelivery delivery) {
+        private static List<String> sendWhile(LogDelivery delivery, IntPredicate more, Runnable flush) {
             List<String> messages = new ArrayList<>(DOCUMENTS);
-            for (int i = 0; i < DOCUMENTS; i++) {
+            for (int i = 0; more.test(i); i++) {
                 String message = "document " + i;
                 messages.add(message);
                 delivery.send(Map.of("logmessage", message));
                 if (i % 500 == 0) {
-                    delivery.flush();
+                    flush.run();
                 }
             }
             return messages;
+        }
+
+        /**
+         * Flushes until the pending batch has room for the next 500 documents, which would otherwise be discarded
+         * past its limit rather than sent, on a machine faster than the system while a failure holds it back.
+         */
+        private static void flushForRoom(StrugglingDelivery delivery) {
+            long deadlineNanos = System.nanoTime() + SECONDS.toNanos(10);
+            delivery.flush();
+            while (delivery.getMetrics().pendingDocuments() > 500 && System.nanoTime() < deadlineNanos) {
+                LockSupport.parkNanos(MILLISECONDS.toNanos(1));
+                delivery.flush();
+            }
         }
 
         /**
@@ -168,6 +189,8 @@ class LoadTest {
         private static final int EVENTS_PER_THREAD = 12_500;
         private static final int BURST = 20;
         private static final String EVICTED = "internal queue capacity exceeded, discarding the oldest pending event";
+
+        private int threadsStarted;
 
         @Test
         @DisplayName("Delivers or reports every event logged by concurrent threads while the downstream system times out")
@@ -194,15 +217,22 @@ class LoadTest {
         @Test
         @DisplayName("Reports every event a downstream system never answering holds once stopped")
         void testEveryEventIsAccountedForWhenRequestsAreNeverAnswered() throws Exception {
-            // given: one request in 100 never answered, which soon holds every transmission slot, the background
-            // thread then waiting for one until the stop gives up on it
+            // given: one request in 10 never answered, which soon holds every transmission slot, the background
+            // thread then waiting for one, once the batch is full, until the stop gives up on it
             var ledger = new Ledger();
             var configuration = configuration().closeTimeout(Duration.ofSeconds(1)).build();
-            var appender = new StrugglingAppender(configuration, new StrugglingSystem(ledger, seed, 100), ledger);
+            var system = new StrugglingSystem(ledger, seed, 10);
+            var appender = new StrugglingAppender(configuration, system, ledger);
             Logger logger = startContext(appender);
 
-            // when
-            List<String> messages = logConcurrently(logger, reportKeepingUp(appender, ledger));
+            // when: logging on until every slot is held, then past what the batch and the queue have room for
+            int slots = configuration.getDeliveryOptions().maxConcurrentTransmissions();
+            List<String> messages = new ArrayList<>();
+            boolean everySlotHeld;
+            do {
+                everySlotHeld = system.unanswered() >= slots;
+                messages.addAll(logConcurrently(logger, reportKeepingUp(appender, ledger)));
+            } while (!everySlotHeld);
             long start = System.nanoTime();
             context.stop();
             long stopMillis = (System.nanoTime() - start) / 1_000_000;
@@ -260,14 +290,16 @@ class LoadTest {
 
         /**
          * Logs {@link #EVENTS_PER_THREAD} events from each of {@link #THREADS} threads at once, each with a message
-         * of its own, in bursts of {@link #BURST}.
+         * of its own, those of a former call included, in bursts of {@link #BURST}.
          *
          * @param betweenBursts What a thread does once it logged a burst
          * @return The message of each event logged
          */
-        private static List<String> logConcurrently(Logger logger, Runnable betweenBursts) throws InterruptedException {
+        private List<String> logConcurrently(Logger logger, Runnable betweenBursts) throws InterruptedException {
+            int first = threadsStarted;
+            threadsStarted += THREADS;
             List<Thread> threads = new ArrayList<>();
-            for (int t = 0; t < THREADS; t++) {
+            for (int t = first; t < threadsStarted; t++) {
                 int thread = t;
                 threads.add(Thread.ofPlatform().name("load-" + t).start(() -> {
                     for (int i = 1; i <= EVENTS_PER_THREAD; i++) {
@@ -282,7 +314,7 @@ class LoadTest {
                 thread.join();
             }
             List<String> messages = new ArrayList<>(THREADS * EVENTS_PER_THREAD);
-            for (int t = 0; t < THREADS; t++) {
+            for (int t = first; t < threadsStarted; t++) {
                 for (int i = 1; i <= EVENTS_PER_THREAD; i++) {
                     messages.add("event " + t + "-" + i);
                 }

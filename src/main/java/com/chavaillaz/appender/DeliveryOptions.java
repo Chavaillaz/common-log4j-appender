@@ -151,8 +151,9 @@ public final class DeliveryOptions {
 
     /**
      * Number of accumulated documents that triggers a transmission, {@code 1} sending every document on its own
-     * as it arrives. Defaults to {@code 1}; an appender shipping logs over the network normally raises it. At
-     * least {@code 1}.
+     * as it arrives. Above {@code 1}, more documents are sent together while the downstream system is slow (see
+     * {@link #maxConcurrentTransmissions()}). Defaults to {@code 1}; an appender shipping logs over the network
+     * normally raises it. At least {@code 1}.
      *
      * @return The flush threshold
      */
@@ -185,8 +186,10 @@ public final class DeliveryOptions {
     }
 
     /**
-     * Maximum number of requests in flight at once, the next batch waiting for a slot past it. Defaults to
-     * {@code 4}; at least {@code 1}.
+     * Maximum number of requests in flight at once. While there are as many, the batch goes on filling up, and is
+     * sent as soon as one of them ends. The thread sending the documents, the background thread of an appender, waits
+     * for that only once the batch reached {@link #maxPendingDocuments()} or {@link #maxPendingBytes()}, or for every
+     * document with a {@link #flushThreshold()} of {@code 1}. Defaults to {@code 4}; at least {@code 1}.
      *
      * @return The maximum number of concurrent transmissions
      */
@@ -208,7 +211,10 @@ public final class DeliveryOptions {
 
     /**
      * Maximum number of documents per request, a bigger batch being split into chunks transmitted and retried
-     * independently. Defaults to {@link Integer#MAX_VALUE}, not splitting by count; at least {@code 1}.
+     * independently. Defaults to {@link Integer#MAX_VALUE}, not splitting by count: a request can then hold
+     * {@link #maxPendingDocuments()}, when the downstream system is slow or back after an outage, unless
+     * {@link #maxRequestBytes()} bounds it. A request the client gives up on before its answer is sent again just as
+     * big, which a slow system may never catch up with. At least {@code 1}.
      *
      * @return The maximum number of documents per request
      */
