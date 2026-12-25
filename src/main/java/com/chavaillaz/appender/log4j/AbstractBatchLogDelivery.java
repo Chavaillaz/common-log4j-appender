@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.jspecify.annotations.Nullable;
 
@@ -57,6 +58,12 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      * {@link #setListener(LogDeliveryListener)} may replace it from any thread while transmissions read it.
      */
     private volatile LogDeliveryListener listener;
+
+    /**
+     * What hands the documents dropped to the dead-letter appender of the appender, if any. Apart from
+     * {@link #listener}, which the application replaces, or composes with its own, whenever it wants.
+     */
+    private final AtomicReference<LogDeliveryListener> deadLetterListener = new AtomicReference<>(LogDeliveryListener.NOOP);
 
     private final Batcher<Map<String, Object>> batcher;
 
@@ -124,7 +131,8 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
 
                     @Override
                     public void onDropped(List<Map<String, Object>> dropped, String reason) {
-                        AbstractBatchLogDelivery.this.listener.onDocumentsDropped(dropped, reason);
+                        LogDeliveryListener.compose(AbstractBatchLogDelivery.this.listener, deadLetterListener.get())
+                                .onDocumentsDropped(dropped, reason);
                     }
                 })
                 .build();
@@ -171,12 +179,32 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
     }
 
     /**
-     * Sets the listener to notify of the outcome of every transmission attempt.
+     * Sets the listener to notify of the outcome of every transmission attempt, instead of the current one: compose
+     * it with {@link #getListener()} to keep both. The appender nested for the dead letters, if any, gets the
+     * documents dropped whatever the listener.
      *
      * @param listener The listener, or {@code null} to stop notifying any listener
      */
     public void setListener(@Nullable LogDeliveryListener listener) {
         this.listener = listener != null ? listener : LogDeliveryListener.NOOP;
+    }
+
+    /**
+     * What hands the documents dropped to the dead-letter appender, for the appender to report those it discards.
+     *
+     * @return The listener, {@link LogDeliveryListener#NOOP} without a dead-letter appender
+     */
+    LogDeliveryListener getDeadLetterListener() {
+        return deadLetterListener.get();
+    }
+
+    /**
+     * Sets what hands the documents dropped to the dead-letter appender.
+     *
+     * @param deadLetterListener The listener, notified after {@link #getListener()}
+     */
+    void setDeadLetterListener(LogDeliveryListener deadLetterListener) {
+        this.deadLetterListener.set(deadLetterListener);
     }
 
     /**
