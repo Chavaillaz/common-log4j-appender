@@ -101,6 +101,33 @@ class PendingBatchTest {
     }
 
     @Test
+    @DisplayName("Takes one request at a time, the elements it leaves keeping their size and their streaks")
+    void testTakeRequestLeavesTheOthersAsTheyAre() {
+        // Given: elements weighing 4, 3, 2 and 1 bytes, the first two having failed twice
+        PendingBatch<String> batch = measuredByLength();
+        batch.append(List.of("cc", "d"));
+        batch.prepend(new Chunk<>(List.of("aaaa", "bbb"), List.of(new FailureRun(2, 2))));
+
+        // When: at most 6 bytes
+        Chunk<String> first = batch.takeRequest(0, 6);
+
+        // Then
+        assertThat(first.elements()).containsExactly("aaaa");
+        assertThat(first.runs()).containsExactly(new FailureRun(2, 1));
+        assertThat(batch.size()).isEqualTo(3);
+        assertThat(batch.bytes()).isEqualTo(6);
+
+        // When: at most two elements
+        Chunk<String> second = batch.takeRequest(2, 0);
+
+        // Then
+        assertThat(second.elements()).containsExactly("bbb", "cc");
+        assertThat(second.runs()).containsExactly(new FailureRun(2, 1), new FailureRun(0, 1));
+        assertThat(batch.size()).isEqualTo(1);
+        assertThat(batch.bytes()).isEqualTo(1);
+    }
+
+    @Test
     @DisplayName("Hands each chunk over as an unmodifiable list of its own")
     void testChunksAreUnmodifiable() {
         // Given

@@ -320,12 +320,15 @@ group holding them: a test added, renamed or removed changes this list too.
 - Runs its timeouts on a daemon platform thread, which the first transmission starts and the close ends
 - Still cancels the future of a transmission a close gave up on once its timeout elapses
 - Leaves no platform thread behind for a transmission a close gave up on, once its transport returned
+- Lets go of the elements of a transmission once it is answered, without waiting for its timeout
 - Runs each timeout once it elapsed, in order, except those cancelled before
 - Starts its thread with the first timeout, and ends it once closed with no transport being called
 - Leaves to a virtual thread the timeout of a transmission whose transport returned, once closed
 - Still runs the timeout of a transmission whose transport returned, once closed
 - Runs the timeouts left on its own thread as long as no virtual thread runs
 - Runs the timeout of a transmission that only gets to run once closed
+- Wakes its thread up for a transmission starting while none is in flight
+- Ends its thread, once closed, as soon as the last transport being called returns, or its transmission is answered
 - Goes on after a timeout that fails, or leaves its thread interrupted
 - Starts its thread with a later timeout when it could not with the first one
 - Waits for the answer for as long as it takes without a timeout, or with one that is not positive
@@ -381,6 +384,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Holds up the thread filling the batch rather than discarding the rejected elements set aside
 - Holds up the thread filling the batch while what failed is given another try, rather than discarding from it
 - Holds up the thread filling the batch once the transport recovered, until it is within the pending limits again
+- Sends what a failure held off with every free permit once a request in flight is accepted
 - Leaves the batch to the next flush once the transmission it waits for fails, discarding the oldest past a limit
 - Keeps the elements a thread interrupted while waiting for room added, past a limit included
 - Discards the oldest elements once a thread interrupted already fills the batch further past a limit
@@ -414,6 +418,8 @@ group holding them: a test added, renamed or removed changes this list too.
 - Treats a measurement that throws as weightless instead of failing the pipeline
 - Retries a chunk whose transport threw an Error instead of leaking its transmission permit
 - Retries a chunk whose thread failed to start with an Error instead of leaking its permit
+- Keeps the elements in front of the batch when no thread could be started for them, rather than trying over and over
+- Keeps rejected elements set aside when no thread could be started to send them again
 - Notifies a discard on the calling thread when its own thread failed to start with an Error
 - Still requeues a failed chunk when the listener notified of that failure throws an Error
 - Still requeues a failed chunk when the backoff policy consulted for it throws an Error
@@ -451,6 +457,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Keeps the streaks of the elements behind a chunk whose runs leave out its last elements
 - Forgets the streaks of the elements a trim discards
 - Splits within the request limits, each chunk carrying the streaks of its own elements
+- Takes one request at a time, the elements it leaves keeping their size and their streaks
 - Hands each chunk over as an unmodifiable list of its own
 - Discards the oldest elements until the batch fits within the size given
 - Never counts a negative size once an element weighs more leaving than it did coming in
