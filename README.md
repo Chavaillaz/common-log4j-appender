@@ -587,7 +587,7 @@ name, durations in milliseconds, along with `Converter`, the class name of the c
 | `MaxQueuedEvents` | Maximum logging events queued awaiting conversion and batching by the background thread; the oldest is discarded past that to make room for a new one. Defaults to `10'000`. |
 | `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to `1s`; `0` disables it, retrying with the next flush, or with the next log when each is sent individually. |
 | `MaxRetryBackoff` | Cap the delay above never grows past, lower for a full batch (see step 5 above). Defaults to `30s`. |
-| `CloseTimeout` | Maximum time the delivery waits, while closing, for in-flight transmissions to complete before giving up and reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `null` waits indefinitely. |
+| `CloseTimeout` | Maximum time the delivery waits, while closing, for in-flight transmissions to complete before giving up and reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, and always for `LogManager.shutdown()`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `null` waits indefinitely. |
 
 `Application`, `Host` and `Environment` come from `LogConfiguration` itself; everything else is a component
 of the `DeliveryOptions` it returns, all with usable defaults.
@@ -628,7 +628,10 @@ allow 4 x 50 MiB in flight along with 64 MiB pending.
   emitted just before shutdown aren't lost. That last flush also sends the rejected documents still waiting for
   their retry, whatever is left of their delay. Both waits share one budget: the `shutdownTimeout` attribute (in
   milliseconds) of the root `<Configuration>` element of your Log4j2 configuration or, while it is left at
-  its default of `0` (also what a reconfiguration passes), `CloseTimeout`. The delivery is closed within
+  its default of `0` (also what a reconfiguration passes), `CloseTimeout`. `LogManager.shutdown()` gets
+  `CloseTimeout` whatever `shutdownTimeout` says: Log4j2 then passes 50 ms, which nobody chose and which the
+  first request of a client outlasts. A `shutdownTimeout` of exactly `50` can't be told apart from it, so set
+  another value, `49` for instance, to really stop within 50 ms. The delivery is closed within
   what the accepted logs left of it, so a downstream system that accepts a connection and then never
   answers can't hold up the JVM past that budget. Anything still pending once it is spent — events still
   queued or waiting to be reported, a batch still waiting for a transmission slot, a failing final
