@@ -52,7 +52,8 @@ import com.chavaillaz.appender.internal.ThreadFactories;
  * {@link #getMetrics()}, and logged.
  * <p>
  * An event at least as severe as {@link DeliveryOptions#flushLevel()} flushes the batch once no other event waits
- * behind it in the queue, so that it is not held back by settings favoring throughput.
+ * behind it in the queue, so that it is not held back by settings favoring throughput. After a failed request, it
+ * leaves the retry to the periodic flush.
  * <p>
  * The threads of an appender run with its class loader, the one of the concrete plugin, as their context class
  * loader, whatever thread starts it: a converter, or a library it calls, finds through it what it looks up
@@ -282,14 +283,17 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
 
     /**
      * Whether the given event is at least as severe as {@link DeliveryOptions#flushLevel()}, and so flushes the
-     * batch. Always {@code false} while that setting is unset, or for an event without level.
+     * batch. Always {@code false} while that setting is unset, or for an event without level, and after a failed
+     * request until one succeeds: flushing retries its documents, which severe events would have given up on (see
+     * {@link DeliveryOptions#maxConsecutiveFailures()}) well before the periodic flush does.
      *
      * @param event The logging event to check
      * @return {@code true} if this event should trigger a flush
      */
     private boolean isUrgent(LogEvent event) {
         Level eventLevel = event.getLevel();
-        return flushLevel != null && eventLevel != null && eventLevel.isMoreSpecificThan(flushLevel);
+        return flushLevel != null && eventLevel != null && eventLevel.isMoreSpecificThan(flushLevel)
+                && !(logDeliveryHandler instanceof AbstractBatchLogDelivery<?> delivery && delivery.isFailing());
     }
 
     /**
