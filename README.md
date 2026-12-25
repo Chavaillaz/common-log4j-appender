@@ -655,6 +655,15 @@ allow 4 x 50 MiB in flight along with 64 MiB pending.
   appenders one after the other, each with the whole budget, and the budgets of several appenders add
   up: two of them with the default take 10 seconds during an outage, so it is their sum that must stay under
   the kill. A process killed while the stop still waits reports none of what is pending.
+- **Servlet API on the class path:** Log4j2 then takes the application for one its servlet container stops, and
+  installs no shutdown hook. Nothing stops the appender when the JVM ends, and the events it still holds are
+  neither sent nor reported as dropped. In a servlet container, add `org.apache.logging.log4j:log4j-jakarta-web`, in
+  the version of your Log4j2, which stops the appenders along with the web application: without it, their threads
+  outlive that application as well. It gives each of them 30 seconds, whatever `shutdownTimeout` and `CloseTimeout`
+  say, unless the context parameter `log4j.stop.timeout` sets another number of seconds. In any other program, one
+  embedding its server included, put `log4j2.shutdownHookEnabled = true` in a `log4j2.component.properties` file on
+  the class path, or end with `LogManager.shutdown()`. A Spring Boot application started by its `main` method needs
+  neither, Spring Boot stopping Log4j2 itself.
 - **Failures:** if `sendBulk` completes its future with `TransmissionResult.failure(...)` (or throws, or
   the future completes exceptionally, or not within `TransmissionTimeout`), the batch is kept and retried later
   instead of lost, up to the
