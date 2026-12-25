@@ -648,6 +648,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Hands the documents dropped to its dead-letter appender as well as to the listener of its delivery
 - Hands each document dropped once to its dead-letter appender whatever listener the application sets
 - Reports a delivery taking no listener rather than leaving its dead-letter appender idle in silence
+- Declares every field Log4j2 sets by reflection, which a GraalVM native image would leave out
 - Requires a name, as every appender does
 
 #### As a packaged library

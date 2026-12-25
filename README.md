@@ -371,6 +371,12 @@ A project generating code with Lombok names it there too, a path named there rep
 compiler rather than adding to it. On the module path, the project also declares the module shown under
 [Installation](#installation).
 
+A GraalVM native image also needs to be told of the fields of your builder, which Log4j2 sets by reflection.
+From Log4j2 2.25 on, the same processor path lists them too: give the compiler `-Alog4j.graalvm.groupId=...` and
+`-Alog4j.graalvm.artifactId=...`, those of your project, which name the file it writes. The JAR of this library
+lists the fields your builder inherits. The class a `Converter` attribute names is left to the application to
+declare.
+
 An application then configures the appender by the name of its plugin, with the attributes of its builder:
 
 ```xml

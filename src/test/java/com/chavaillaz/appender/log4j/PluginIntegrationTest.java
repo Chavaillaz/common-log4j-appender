@@ -7,9 +7,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -28,6 +31,7 @@ import org.apache.logging.log4j.core.config.builder.api.AppenderComponentBuilder
 import org.apache.logging.log4j.core.config.builder.api.ConfigurationBuilder;
 import org.apache.logging.log4j.core.config.builder.api.ConfigurationBuilderFactory;
 import org.apache.logging.log4j.core.config.builder.impl.BuiltConfiguration;
+import org.apache.logging.log4j.core.config.plugins.PluginVisitorStrategy;
 import org.apache.logging.log4j.core.impl.ContextAnchor;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
 import org.apache.logging.log4j.core.util.NetUtils;
@@ -548,6 +552,29 @@ class PluginIntegrationTest {
 
             // then
             assertThat(errors).anySatisfy(error -> assertThat(error).contains("takes no listener", "DeadLetters"));
+        }
+
+        @Test
+        @DisplayName("Declares every field Log4j2 sets by reflection, which a GraalVM native image would leave out")
+        void testFieldsAreDeclaredForANativeImage() throws IOException {
+            // given: the fields a configuration ends up in
+            List<String> fields = Arrays.stream(LogDeliveryAppenderBuilder.class.getDeclaredFields())
+                    .filter(field -> Arrays.stream(field.getAnnotations()).anyMatch(annotation ->
+                            annotation.annotationType().isAnnotationPresent(PluginVisitorStrategy.class)))
+                    .map(Field::getName)
+                    .toList();
+            assertThat(fields).contains("name", "flushThreshold", "deadLetterAppender", "configuration");
+
+            // when: read where the annotation processor of Log4j2 writes them, along with the classes of the library
+            try (InputStream metadata = LogDeliveryAppenderBuilder.class.getResourceAsStream("/META-INF/native-image/"
+                    + "log4j-generated/com.chavaillaz/common-log4j-appender/reflect-config.json")) {
+                assertThat(metadata).isNotNull();
+                String declared = new String(metadata.readAllBytes(), UTF_8);
+
+                // then
+                assertThat(declared).contains("{\"name\":\"" + LogDeliveryAppenderBuilder.class.getName() + "\"");
+                assertThat(fields).allSatisfy(field -> assertThat(declared).contains("{\"name\":\"" + field + "\"}"));
+            }
         }
 
         @Test
