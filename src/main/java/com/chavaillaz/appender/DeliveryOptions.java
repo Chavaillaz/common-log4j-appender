@@ -151,8 +151,9 @@ public final class DeliveryOptions {
 
     /**
      * Number of accumulated documents that triggers a transmission, {@code 1} sending every document on its own
-     * as it arrives. Defaults to {@code 1}; an appender shipping logs over the network normally raises it. At
-     * least {@code 1}.
+     * as it arrives. Above {@code 1}, more documents are sent together while the downstream system is slow (see
+     * {@link #maxConcurrentTransmissions()}). Defaults to {@code 1}; an appender shipping logs over the network
+     * normally raises it. At least {@code 1}.
      *
      * @return The flush threshold
      */
@@ -175,8 +176,9 @@ public final class DeliveryOptions {
     /**
      * Minimum severity, compared with {@link Level#isMoreSpecificThan(Level)}, of an event flushing the batch,
      * along with the events already queued behind it, so that an occasional severe event is not held back by
-     * settings favoring throughput, while a burst of them shares its requests rather than taking one each.
-     * Defaults to {@code null}, disabling it.
+     * settings favoring throughput, while a burst of them shares its requests rather than taking one each. After a
+     * failed request, such an event waits for the periodic flush to retry, or its documents would reach
+     * {@link #maxConsecutiveFailures()} at the pace of severe events. Defaults to {@code null}, disabling it.
      *
      * @return The flush level, or {@code null} if no severity flushes on its own
      */
@@ -185,8 +187,10 @@ public final class DeliveryOptions {
     }
 
     /**
-     * Maximum number of requests in flight at once, the next batch waiting for a slot past it. Defaults to
-     * {@code 4}; at least {@code 1}.
+     * Maximum number of requests in flight at once. While there are as many, the batch goes on filling up, and is
+     * sent as soon as one of them ends. The thread sending the documents, the background thread of an appender, waits
+     * for that only once the batch reached {@link #maxPendingDocuments()} or {@link #maxPendingBytes()}, or for every
+     * document with a {@link #flushThreshold()} of {@code 1}. Defaults to {@code 4}; at least {@code 1}.
      *
      * @return The maximum number of concurrent transmissions
      */
@@ -197,8 +201,11 @@ public final class DeliveryOptions {
     /**
      * Maximum number of documents the pending batch holds while waiting to be (re)transmitted, the oldest ones
      * being discarded past it while transmissions are held off after a failure. A batch reaching it otherwise is
-     * transmitted, as if it reached {@link #flushThreshold()}. The rejected documents set aside until their retry
-     * count too, and are discarded first. Defaults to {@code 10'000}; at least {@code 1}.
+     * transmitted, as if it reached {@link #flushThreshold()}. After a failure, it is transmitted once the delay of
+     * {@link #retryBackoff()} is over, its oldest document first and the others once that one is accepted, where a
+     * smaller batch waits for the next flush. As long as such a request of one document fails, the delay before the
+     * next one grows up to a second only, or up to {@link #retryBackoff()} if longer. The rejected documents set aside
+     * until their retry count too, and are discarded first. Defaults to {@code 10'000}; at least {@code 1}.
      *
      * @return The maximum number of pending documents
      */
@@ -208,7 +215,10 @@ public final class DeliveryOptions {
 
     /**
      * Maximum number of documents per request, a bigger batch being split into chunks transmitted and retried
-     * independently. Defaults to {@link Integer#MAX_VALUE}, not splitting by count; at least {@code 1}.
+     * independently. Defaults to {@link Integer#MAX_VALUE}, not splitting by count: a request can then hold
+     * {@link #maxPendingDocuments()}, when the downstream system is slow or back after an outage, unless
+     * {@link #maxRequestBytes()} bounds it. A request the client gives up on before its answer is sent again just as
+     * big, which a slow system may never catch up with. At least {@code 1}.
      *
      * @return The maximum number of documents per request
      */
@@ -266,7 +276,8 @@ public final class DeliveryOptions {
      * {@link #maxRetryBackoff()}, each delay being drawn at random up to that value, so that instances losing
      * the same system do not retry in lockstep. Newly accumulated documents are held back too while it is in
      * effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to one
-     * second; {@link Duration#ZERO} disables it, and it cannot be negative.
+     * second; {@link Duration#ZERO} disables it, leaving the retry of a batch, however full, to the next flush, and it
+     * cannot be negative.
      *
      * @return The base retry delay
      */
@@ -275,8 +286,8 @@ public final class DeliveryOptions {
     }
 
     /**
-     * Cap of the delay described by {@link #retryBackoff()}, ignored if smaller than it. Defaults to thirty
-     * seconds; it cannot be negative.
+     * Cap of the delay described by {@link #retryBackoff()}, ignored if smaller than it, and lower for a batch that is
+     * full (see {@link #maxPendingDocuments()}). Defaults to thirty seconds; it cannot be negative.
      *
      * @return The maximum retry delay
      */
@@ -302,12 +313,12 @@ public final class DeliveryOptions {
     /**
      * Maximum time closing a delivery waits for the transmissions in flight, its final flush included, before
      * reporting what is still pending through {@link LogDeliveryListener#onDocumentsDropped(List, String)}.
-     * While the {@code shutdownTimeout} of the Log4j2 configuration is left at {@code 0}, also the budget of a
-     * whole appender stop: the events it accepted are processed first, and its delivery closed within what they
-     * left. Defaults to five seconds, so that the platform running the application, which kills a process
-     * taking longer to stop (after 10 seconds for Docker, 30 for Kubernetes), lets it report what is still
-     * pending, the budgets of several appenders adding up as Log4j2 stops them one after the other;
-     * {@code null} waits indefinitely, and it cannot be negative.
+     * While the {@code shutdownTimeout} of the Log4j2 configuration is left at {@code 0}, and whatever it says for
+     * {@code LogManager.shutdown()}, also the budget of a whole appender stop: the events it accepted are processed
+     * first, and its delivery closed within what they left. Defaults to five seconds, so that the platform running
+     * the application, which kills a process taking longer to stop (after 10 seconds for Docker, 30 for
+     * Kubernetes), lets it report what is still pending, the budgets of several appenders adding up as Log4j2 stops
+     * them one after the other; {@code null} waits indefinitely, and it cannot be negative.
      *
      * @return The close timeout, or {@code null} to wait indefinitely
      */

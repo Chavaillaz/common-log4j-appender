@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.jspecify.annotations.Nullable;
 
@@ -30,11 +31,12 @@ import com.chavaillaz.appender.internal.BatcherListener;
  * {@link #sendBulk(List)}.
  * <p>
  * A batch due (its threshold or a pending limit reached, or {@link #flush()} called) is transmitted on a
- * virtual thread of its own, at most {@link DeliveryOptions#maxConcurrentTransmissions()} at once, the thread
- * accumulating documents (the background thread of {@link AbstractLogDeliveryAppender}, never the application
- * thread) waiting for a slot past that. The documents of a failed transmission are put back at the front of the
- * batch and retried, and those rejected out of a transmission accepted in part are retried on their own, holding
- * nothing else back, so that documents may be delivered out of order, each carrying its own timestamp.
+ * virtual thread of its own, at most {@link DeliveryOptions#maxConcurrentTransmissions()} at once. While there are
+ * as many, it goes on filling up until one of them ends, the thread accumulating documents (the background thread of
+ * {@link AbstractLogDeliveryAppender}, never the application thread) waiting for that only once a pending limit is
+ * reached, or for every document with a threshold of one. The documents of a failed transmission are put back at the
+ * front of the batch and retried, and those rejected out of a transmission accepted in part are retried on their own,
+ * holding nothing else back, so that documents may be delivered out of order, each carrying its own timestamp.
  * <p>
  * The pending documents are capped by {@link DeliveryOptions#maxPendingDocuments()} and
  * {@link DeliveryOptions#maxPendingBytes()}, a request by {@link DeliveryOptions#maxRequestDocuments()} and
@@ -56,6 +58,12 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      * {@link #setListener(LogDeliveryListener)} may replace it from any thread while transmissions read it.
      */
     private volatile LogDeliveryListener listener;
+
+    /**
+     * What hands the documents dropped to the dead-letter appender of the appender, if any. Apart from
+     * {@link #listener}, which the application replaces, or composes with its own, whenever it wants.
+     */
+    private final AtomicReference<LogDeliveryListener> deadLetterListener = new AtomicReference<>(LogDeliveryListener.NOOP);
 
     private final Batcher<Map<String, Object>> batcher;
 
@@ -123,7 +131,8 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
 
                     @Override
                     public void onDropped(List<Map<String, Object>> dropped, String reason) {
-                        AbstractBatchLogDelivery.this.listener.onDocumentsDropped(dropped, reason);
+                        LogDeliveryListener.compose(AbstractBatchLogDelivery.this.listener, deadLetterListener.get())
+                                .onDocumentsDropped(dropped, reason);
                     }
                 })
                 .build();
@@ -170,12 +179,32 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
     }
 
     /**
-     * Sets the listener to notify of the outcome of every transmission attempt.
+     * Sets the listener to notify of the outcome of every transmission attempt, instead of the current one: compose
+     * it with {@link #getListener()} to keep both. The appender nested for the dead letters, if any, gets the
+     * documents dropped whatever the listener.
      *
      * @param listener The listener, or {@code null} to stop notifying any listener
      */
     public void setListener(@Nullable LogDeliveryListener listener) {
         this.listener = listener != null ? listener : LogDeliveryListener.NOOP;
+    }
+
+    /**
+     * What hands the documents dropped to the dead-letter appender, for the appender to report those it discards.
+     *
+     * @return The listener, {@link LogDeliveryListener#NOOP} without a dead-letter appender
+     */
+    LogDeliveryListener getDeadLetterListener() {
+        return deadLetterListener.get();
+    }
+
+    /**
+     * Sets what hands the documents dropped to the dead-letter appender.
+     *
+     * @param deadLetterListener The listener, notified after {@link #getListener()}
+     */
+    void setDeadLetterListener(LogDeliveryListener deadLetterListener) {
+        this.deadLetterListener.set(deadLetterListener);
     }
 
     /**
@@ -309,14 +338,16 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      * A transmission not answered within {@link DeliveryOptions#transmissionTimeout()} counts as failed: its slot
      * is freed and its documents are retried, the thread still inside this method is interrupted, and the future
      * it returned is cancelled, an answer coming later being ignored. Give the client a shorter timeout of its
-     * own, whose failure says more. Without either, a request never answered holds one of the
+     * own, whose failure says more, yet long enough for the biggest request to be answered (see
+     * {@link DeliveryOptions#maxRequestDocuments()}). Without either, a request never answered holds one of the
      * {@link DeliveryOptions#maxConcurrentTransmissions()} slots until this delivery closes, and once such
-     * requests hold them all, the next batch waits for a slot until then.
+     * requests hold them all, nothing more is sent until then.
      * <p>
      * On Java 21 to 23, a blocking client must not wait while holding a monitor, inside {@code synchronized}
      * code: the virtual thread then keeps its carrier, and requests waiting on a slow downstream system keep
      * every other virtual thread of the application from running once they hold all the carriers, one per
-     * processor by default.
+     * processor by default. Their timeout, which runs on a platform thread, frees them, unless the client ignores
+     * the interruption as well.
      * <p>
      * It completes with {@link TransmissionResult#success()} when every document was accepted,
      * {@link TransmissionResult#failure(Throwable)} when none was, or
@@ -362,6 +393,16 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
     @Override
     public void close(@Nullable Duration timeout) throws IOException {
         batcher.close(timeout);
+    }
+
+    /**
+     * Whether a request failed as a whole and none succeeded since, for an appender to leave its retry to the periodic
+     * flush rather than to severe events (see {@link DeliveryOptions#flushLevel()}).
+     *
+     * @return {@code true} while the downstream system is failing
+     */
+    boolean isFailing() {
+        return batcher.isFailing();
     }
 
     /**

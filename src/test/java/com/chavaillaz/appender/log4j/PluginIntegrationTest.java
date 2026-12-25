@@ -7,9 +7,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
+import java.io.InputStream;
+import java.lang.reflect.Field;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -19,6 +22,7 @@ import java.util.function.BiConsumer;
 import java.util.stream.IntStream;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.ErrorHandler;
 import org.apache.logging.log4j.core.LogEvent;
@@ -27,6 +31,8 @@ import org.apache.logging.log4j.core.config.builder.api.AppenderComponentBuilder
 import org.apache.logging.log4j.core.config.builder.api.ConfigurationBuilder;
 import org.apache.logging.log4j.core.config.builder.api.ConfigurationBuilderFactory;
 import org.apache.logging.log4j.core.config.builder.impl.BuiltConfiguration;
+import org.apache.logging.log4j.core.config.plugins.PluginVisitorStrategy;
+import org.apache.logging.log4j.core.impl.ContextAnchor;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
 import org.apache.logging.log4j.core.util.NetUtils;
 import org.apache.logging.log4j.message.SimpleMessage;
@@ -38,6 +44,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.chavaillaz.appender.DeliveryOptions;
 import com.chavaillaz.appender.LogDelivery;
@@ -164,7 +172,7 @@ class PluginIntegrationTest {
     @DisplayName("Delivers every message logged right before the context stops with no shutdownTimeout set")
     void testStopWithoutShutdownTimeoutDeliversEveryLoggedMessage() {
         // given: batching and a slow transport, so a burst logged right before stopping is still queued for
-        // the worker, which waits for a transmission slot
+        // the worker, or pending until a transmission slot is free
         Logger logger = startContext(100, 20);
         for (int i = 0; i < 2_000; i++) {
             logger.info("message {}", i);
@@ -181,6 +189,31 @@ class PluginIntegrationTest {
         assertThat(PluginIntegrationTestAppender.RECEIVED_DOCUMENTS)
                 .extracting(document -> document.get("logmessage"))
                 .containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    @DisplayName("Delivers every message logged right before the application calls LogManager.shutdown()")
+    void testLogManagerShutdownDeliversEveryLoggedMessage() {
+        // given: a request taking longer than the 50 ms Log4j2 gives a stop when nobody chose a time for it
+        Logger logger = startContext(100, 200);
+        for (int i = 0; i < 10; i++) {
+            logger.info("message {}", i);
+        }
+
+        // when: shut down as an application does it, for the context of this test rather than for the one the
+        // class loader of the caller has
+        ContextAnchor.THREAD_CONTEXT.set(context);
+        try {
+            LogManager.shutdown(true);
+        } finally {
+            ContextAnchor.THREAD_CONTEXT.remove();
+        }
+
+        // then
+        assertThat(context.isStopped()).isTrue();
+        assertThat(PluginIntegrationTestAppender.RECEIVED_DOCUMENTS)
+                .extracting(document -> document.get("logmessage"))
+                .containsExactlyInAnyOrderElementsOf(IntStream.range(0, 10).mapToObj(i -> "message " + i).toList());
     }
 
     /**
@@ -429,6 +462,64 @@ class PluginIntegrationTest {
             assertThat(deadLetters.isStopped()).isTrue();
         }
 
+        @ParameterizedTest(name = "one {0}")
+        @ValueSource(strings = {"removed", "replaced", "composed with getListener()"})
+        @DisplayName("Hands each document dropped once to its dead-letter appender whatever listener the application sets")
+        void testDeadLettersDoNotDependOnTheListener(String listener) {
+            // given: a running appender discarding an event it fails to convert, and whose delivery gives up on a
+            // document at its first failure
+            var deadLetters = new RecordingAppender("DeadLetters", null);
+            var appender = new ListeningAppender(new OptionsBuilder(DeliveryOptions.defaults())
+                    .setName("Listening")
+                    .setDeadLetterAppender(deadLetters)) {
+                @Override
+                protected LogConverter getLogConverter() {
+                    return event -> {
+                        if (event.getMessage().getFormattedMessage().equals("not converted")) {
+                            throw new IllegalStateException("Expected by the test");
+                        }
+                        return super.getLogConverter().convert(event);
+                    };
+                }
+            };
+            appender.start();
+
+            // and: an application setting a listener of its own on that delivery
+            var delivery = (AbstractBatchLogDelivery<?>) appender.getLogDeliveryHandler();
+            var observed = new CopyOnWriteArrayList<Object>();
+            var added = new LogDeliveryListener() {
+                @Override
+                public void onDocumentsDropped(List<Map<String, Object>> documents, String reason) {
+                    documents.forEach(document -> observed.add(document.get("logmessage")));
+                }
+            };
+            delivery.setListener(switch (listener) {
+                case "removed" -> null;
+                case "replaced" -> added;
+                default -> LogDeliveryListener.compose(delivery.getListener(), added);
+            });
+
+            // when
+            for (String message : List.of("given up", "not converted")) {
+                appender.append(Log4jLogEvent.newBuilder()
+                        .setLoggerName("test")
+                        .setLevel(Level.INFO)
+                        .setMessage(new SimpleMessage(message))
+                        .build());
+            }
+            appender.stop(5, SECONDS);
+
+            // then
+            assertThat(deadLetters.lines()).hasSize(2)
+                    .anySatisfy(line -> assertThat(line).contains("\"logmessage\":\"given up\""))
+                    .anySatisfy(line -> assertThat(line).contains("\"logmessage\":\"not converted\""));
+            if (listener.equals("removed")) {
+                assertThat(observed).isEmpty();
+            } else {
+                assertThat(observed).containsExactlyInAnyOrder("given up", "not converted");
+            }
+        }
+
         @Test
         @DisplayName("Reports a delivery taking no listener rather than leaving its dead-letter appender idle in silence")
         void testDeliveryTakingNoListenerIsReported() {
@@ -461,6 +552,29 @@ class PluginIntegrationTest {
 
             // then
             assertThat(errors).anySatisfy(error -> assertThat(error).contains("takes no listener", "DeadLetters"));
+        }
+
+        @Test
+        @DisplayName("Declares every field Log4j2 sets by reflection, which a GraalVM native image would leave out")
+        void testFieldsAreDeclaredForANativeImage() throws IOException {
+            // given: the fields a configuration ends up in
+            List<String> fields = Arrays.stream(LogDeliveryAppenderBuilder.class.getDeclaredFields())
+                    .filter(field -> Arrays.stream(field.getAnnotations()).anyMatch(annotation ->
+                            annotation.annotationType().isAnnotationPresent(PluginVisitorStrategy.class)))
+                    .map(Field::getName)
+                    .toList();
+            assertThat(fields).contains("name", "flushThreshold", "deadLetterAppender", "configuration");
+
+            // when: read where the annotation processor of Log4j2 writes them, along with the classes of the library
+            try (InputStream metadata = LogDeliveryAppenderBuilder.class.getResourceAsStream("/META-INF/native-image/"
+                    + "log4j-generated/com.chavaillaz/common-log4j-appender/reflect-config.json")) {
+                assertThat(metadata).isNotNull();
+                String declared = new String(metadata.readAllBytes(), UTF_8);
+
+                // then
+                assertThat(declared).contains("{\"name\":\"" + LogDeliveryAppenderBuilder.class.getName() + "\"");
+                assertThat(fields).allSatisfy(field -> assertThat(declared).contains("{\"name\":\"" + field + "\"}"));
+            }
         }
 
         @Test
@@ -500,7 +614,7 @@ class PluginIntegrationTest {
      * An appender whose delivery refuses every request, giving up on a document at its first failure, and has a
      * listener of its own recording the documents dropped.
      */
-    static final class ListeningAppender extends AbstractLogDeliveryAppender<TestLogConfiguration> {
+    static class ListeningAppender extends AbstractLogDeliveryAppender<TestLogConfiguration> {
 
         final List<Map<String, Object>> dropped = new CopyOnWriteArrayList<>();
 

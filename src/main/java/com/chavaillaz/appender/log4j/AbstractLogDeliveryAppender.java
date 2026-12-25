@@ -1,5 +1,6 @@
 package com.chavaillaz.appender.log4j;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import java.time.Duration;
@@ -18,6 +19,7 @@ import org.apache.logging.log4j.core.Filter;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.selector.ContextSelector;
 import org.apache.logging.log4j.core.util.Constants;
 import org.apache.logging.log4j.message.AsynchronouslyFormattable;
 import org.apache.logging.log4j.message.Message;
@@ -52,7 +54,8 @@ import com.chavaillaz.appender.internal.ThreadFactories;
  * {@link #getMetrics()}, and logged.
  * <p>
  * An event at least as severe as {@link DeliveryOptions#flushLevel()} flushes the batch once no other event waits
- * behind it in the queue, so that it is not held back by settings favoring throughput.
+ * behind it in the queue, so that it is not held back by settings favoring throughput. After a failed request, it
+ * leaves the retry to the periodic flush.
  * <p>
  * The threads of an appender run with its class loader, the one of the concrete plugin, as their context class
  * loader, whatever thread starts it: a converter, or a library it calls, finds through it what it looks up
@@ -282,14 +285,17 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
 
     /**
      * Whether the given event is at least as severe as {@link DeliveryOptions#flushLevel()}, and so flushes the
-     * batch. Always {@code false} while that setting is unset, or for an event without level.
+     * batch. Always {@code false} while that setting is unset, or for an event without level, and after a failed
+     * request until one succeeds: flushing retries its documents, which severe events would have given up on (see
+     * {@link DeliveryOptions#maxConsecutiveFailures()}) well before the periodic flush does.
      *
      * @param event The logging event to check
      * @return {@code true} if this event should trigger a flush
      */
     private boolean isUrgent(LogEvent event) {
         Level eventLevel = event.getLevel();
-        return flushLevel != null && eventLevel != null && eventLevel.isMoreSpecificThan(flushLevel);
+        return flushLevel != null && eventLevel != null && eventLevel.isMoreSpecificThan(flushLevel)
+                && !(logDeliveryHandler instanceof AbstractBatchLogDelivery<?> delivery && delivery.isFailing());
     }
 
     /**
@@ -363,8 +369,8 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * Starts the dead-letter appender, if any, and adds the listener handing it the dropped documents to the
-     * one of the delivery, which every document dropped reaches, those this appender discards included.
+     * Starts the dead-letter appender, if any, and has the delivery hand it every document dropped, those this
+     * appender discards included, whatever its listener.
      *
      * @param handler The delivery just created
      */
@@ -377,11 +383,7 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
             deadLetters.start();
         }
         if (handler instanceof AbstractBatchLogDelivery<?> delivery) {
-            LogDeliveryListener listener = delivery.getListener();
-            DeadLetterListener deadLetterListener = new DeadLetterListener(deadLetters);
-            delivery.setListener(listener == LogDeliveryListener.NOOP
-                    ? deadLetterListener
-                    : LogDeliveryListener.compose(listener, deadLetterListener));
+            delivery.setDeadLetterListener(new DeadLetterListener(deadLetters));
         } else {
             error("The delivery " + handler.getClass().getName() + " takes no listener: the documents it drops "
                     + "will not reach the dead-letter appender " + deadLetters.getName());
@@ -531,10 +533,10 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * Reports discarded events to the listener of the delivery in one notification, on the calling thread: the
-     * one of {@link #discardReporter}, or the one stopping this appender. A listener saving them usually pays
-     * per call, and a stop timing out abandons up to a full queue at once. They are converted by
-     * {@link #defaultConverter}, and only for a listener other than {@link LogDeliveryListener#NOOP}.
+     * Reports discarded events to the listener of the delivery and to the dead-letter appender in one notification,
+     * on the calling thread: the one of {@link #discardReporter}, or the one stopping this appender. A listener
+     * saving them usually pays per call, and a stop timing out abandons up to a full queue at once. They are
+     * converted by {@link #defaultConverter}, and only when one of the two is there to receive them.
      *
      * @param events The logging events being discarded
      * @param reason A short, human-readable explanation of why they were discarded
@@ -546,7 +548,10 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
         }
         try {
             LogDeliveryListener listener = handler.getListener();
-            if (listener == LogDeliveryListener.NOOP) {
+            LogDeliveryListener deadLetterListener = handler instanceof AbstractBatchLogDelivery<?> delivery
+                    ? delivery.getDeadLetterListener()
+                    : LogDeliveryListener.NOOP;
+            if (listener == LogDeliveryListener.NOOP && deadLetterListener == LogDeliveryListener.NOOP) {
                 // Nothing would read the documents, not worth converting, stack traces included
                 return;
             }
@@ -558,7 +563,8 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
                 }
             }
             if (!documents.isEmpty()) {
-                listener.onDocumentsDropped(List.copyOf(documents), reason);
+                LogDeliveryListener.compose(listener, deadLetterListener)
+                        .onDocumentsDropped(List.copyOf(documents), reason);
             }
         } catch (Throwable e) {
             // Throwable: a listener failing must not end the thread reporting, nor escape a stop
@@ -705,7 +711,9 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
      * @param timeout  The maximum time the whole stop may take, or {@code 0} or less for
      *                 {@link DeliveryOptions#closeTimeout()} instead: Log4j2 passes {@code 0} when its
      *                 {@code shutdownTimeout} is left unset, and on every reconfiguration, meaning each appender
-     *                 uses its own default
+     *                 uses its own default. So it does for the {@link ContextSelector#DEFAULT_STOP_TIMEOUT} of
+     *                 50 ms, which {@code LogManager.shutdown()} passes whatever the configuration says, and which
+     *                 the first request of a client outlasts: 50 ms chosen on purpose cannot be told apart
      * @param timeUnit The unit of {@code timeout}
      * @return Always {@code true}
      */
@@ -714,7 +722,9 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
         // From the start, as the appenders of Log4j2 do, rather than started for as long as the stop takes
         setStopping();
         long startNanos = System.nanoTime();
-        long budgetNanos = timeout > 0 ? timeUnit.toNanos(timeout) : defaultStopTimeoutNanos();
+        boolean chosen = timeout > 0
+                && timeUnit.toNanos(timeout) != MILLISECONDS.toNanos(ContextSelector.DEFAULT_STOP_TIMEOUT);
+        long budgetNanos = chosen ? timeUnit.toNanos(timeout) : defaultStopTimeoutNanos();
         try {
             // No more flushes nor events, and the queued ones processed, so that closing the handler flushes them.
             // Those still queued once the budget is spent, or the wait interrupted, are reported in one notification
@@ -761,7 +771,7 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * How long {@link #stop(long, TimeUnit)} may take when Log4j2 leaves it to the appender:
+     * How long {@link #stop(long, TimeUnit)} may take when nobody chose a time for it:
      * {@link DeliveryOptions#closeTimeout()}.
      *
      * @return The time to wait in nanoseconds, {@link Long#MAX_VALUE} to wait indefinitely

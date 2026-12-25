@@ -37,9 +37,11 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import org.apache.logging.log4j.Level;
@@ -63,6 +65,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.chavaillaz.appender.DeadLetterListener;
 import com.chavaillaz.appender.DeliveryHealth;
@@ -143,6 +147,43 @@ class AbstractLogDeliveryAppenderTest {
             }
             sleep(1);
         }
+    }
+
+    /**
+     * Waits until the metrics of the given appender meet the given condition.
+     */
+    private static void awaitMetrics(AbstractLogDeliveryAppender<?> appender, Predicate<DeliveryMetrics> condition)
+            throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + SECONDS.toNanos(5);
+        while (!condition.test(appender.getMetrics())) {
+            if (System.nanoTime() > deadlineNanos) {
+                throw new AssertionError("Timed out waiting for the expected metrics, got " + appender.getMetrics());
+            }
+            sleep(1);
+        }
+    }
+
+    /**
+     * An appender whose requests are answered at once by the given function, on the thread sending them.
+     */
+    private static AbstractLogDeliveryAppender<TestLogConfiguration> appenderSending(
+            TestLogConfiguration configuration,
+            Function<List<Map<String, Object>>, TransmissionResult<Map<String, Object>>> system) {
+        return new AbstractLogDeliveryAppender<>("appender-name", null, configuration) {
+            @Override
+            protected LogDelivery createLogDeliveryHandler() {
+                return new AbstractBatchLogDelivery<>(configuration) {
+                    @Override
+                    protected CompletableFuture<TransmissionResult<Map<String, Object>>> sendBulk(List<Map<String, Object>> documents) {
+                        return completedFuture(system.apply(documents));
+                    }
+                };
+            }
+        };
+    }
+
+    private static List<Object> messagesOf(List<Map<String, Object>> documents) {
+        return documents.stream().map(document -> document.get("logmessage")).toList();
     }
 
     /**
@@ -754,7 +795,7 @@ class AbstractLogDeliveryAppenderTest {
             appender.stop(5, SECONDS);
 
             // then: a single flush once nothing waits any more, where each urgent event used to have the few
-            // documents before it sent in a request of their own, the worker waiting for a free slot each time
+            // documents before it sent in a request of their own
             assertThat(appender.getProcessedMessages())
                     .containsExactly("first", "urgent", "urgent too", "last", "flush", "next");
         }
@@ -782,6 +823,80 @@ class AbstractLogDeliveryAppenderTest {
 
             // then: the urgent event is flushed by that task, rather than by the flush of the next period
             assertThat(appender.getProcessedMessages()).containsExactly("first", "flush", "urgent", "flush");
+        }
+
+        @Test
+        @DisplayName("Leaves an urgent event to the periodic flush after a failed request, until one succeeds again")
+        void testUrgentEventDoesNotRetryAFailedRequest() throws Exception {
+            // given: a downstream system refusing everything at first, no backoff holding anything off, and no
+            // periodic flush due for a long time
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(100)
+                    .flushInterval(Duration.ofSeconds(10))
+                    .flushLevel(Level.WARN).build();
+            var requests = new CopyOnWriteArrayList<List<Object>>();
+            var available = new AtomicBoolean();
+            var appender = appenderSending(configuration, documents -> {
+                requests.add(messagesOf(documents));
+                return available.get() ? TransmissionResult.success() : TransmissionResult.failure(null);
+            });
+            appender.start();
+            appender.append(realLogEvent("a", Level.ERROR));
+            awaitMetrics(appender, metrics -> metrics.failedTransmissions() == 1 && metrics.transmissionsInFlight() == 0);
+
+            // when: two more urgent events come during the outage, which lasts until the worker is done with them and
+            // any request they caused was answered, then a periodic flush once it is over
+            appender.append(realLogEvent("b", Level.ERROR));
+            appender.append(realLogEvent("c", Level.ERROR));
+            ThreadPoolExecutor worker = workerExecutorOf(appender);
+            awaitMetrics(appender, metrics -> worker.getCompletedTaskCount() == 3 && metrics.transmissionsInFlight() == 0);
+            available.set(true);
+            requestPeriodicFlush(appender);
+            awaitMetrics(appender, metrics -> metrics.transmittedDocuments() == 3 && metrics.transmissionsInFlight() == 0);
+
+            // then: they spent none of the attempts of the first one
+            assertThat(requests).containsExactly(List.of("a"), List.of("a", "b", "c"));
+
+            // when
+            appender.append(realLogEvent("d", Level.ERROR));
+            awaitSize(requests, 3);
+
+            // then
+            assertThat(requests.getLast()).containsExactly("d");
+
+            // cleanup
+            appender.stop();
+        }
+
+        @Test
+        @DisplayName("Flushes right after an urgent event while a rejected document waits for its retry")
+        void testUrgentEventFlushesDespiteARejectedDocument() throws Exception {
+            // given: a downstream system rejecting one document of its first request, left to the next flush
+            var configuration = TestLogConfiguration.builder()
+                    .flushThreshold(2)
+                    .flushInterval(Duration.ofSeconds(10))
+                    .flushLevel(Level.WARN).build();
+            var requests = new CopyOnWriteArrayList<List<Object>>();
+            var appender = appenderSending(configuration, documents -> {
+                requests.add(messagesOf(documents));
+                return requests.size() == 1
+                        ? TransmissionResult.partialFailure(List.of(documents.getLast()), null)
+                        : TransmissionResult.success();
+            });
+            appender.start();
+            appender.append(realLogEvent("a"));
+            appender.append(realLogEvent("rejected"));
+            awaitMetrics(appender, metrics -> metrics.failedTransmissions() == 1 && metrics.transmissionsInFlight() == 0);
+
+            // when
+            appender.append(realLogEvent("b", Level.ERROR));
+            awaitMetrics(appender, metrics -> metrics.transmittedDocuments() == 3);
+
+            // then: that flush sent both, the one rejected in a request of its own
+            assertThat(requests).containsExactlyInAnyOrder(List.of("a", "rejected"), List.of("b"), List.of("rejected"));
+
+            // cleanup
+            appender.stop();
         }
 
         @Test
@@ -1967,6 +2082,34 @@ class AbstractLogDeliveryAppenderTest {
             assertClosedWithin(appender, Duration.ofMillis(800));
         }
 
+        @ParameterizedTest(name = "{0} {1}: {2}")
+        @CsvSource({
+                "0, MILLISECONDS, false",
+                "50, MILLISECONDS, false",
+                "50000, MICROSECONDS, false",
+                "49, MILLISECONDS, true",
+                "51, MILLISECONDS, true",
+                "50, SECONDS, true"})
+        @DisplayName("Takes the time chosen for a stop, or CloseTimeout for the 0 and the 50 ms Log4j2 passes when nobody chose one")
+        void testStopTakesCloseTimeoutUnlessATimeWasChosen(long timeout, TimeUnit unit, boolean chosen) {
+            // given
+            var configuration = TestLogConfiguration.builder()
+                    .closeTimeout(Duration.ofHours(1)).build();
+            var appender = new RecordingLogDeliveryAppender("appender-name", null, configuration, new CopyOnWriteArrayList<>(), 0);
+            appender.start();
+
+            // when: stopped with nothing to wait for, which leaves nearly all of its time to the delivery
+            appender.stop(timeout, unit);
+
+            // then
+            if (chosen) {
+                assertClosedWithin(appender, Duration.of(timeout, unit.toChronoUnit()));
+            } else {
+                assertThat(appender.getCloseTimeouts()).singleElement()
+                        .satisfies(remaining -> assertThat(remaining).isGreaterThan(Duration.ofMinutes(30)));
+            }
+        }
+
         /**
          * Asserts that the delivery of the given appender was closed once, with a timeout between zero and the
          * given maximum.
@@ -2618,11 +2761,12 @@ class AbstractLogDeliveryAppenderTest {
         @DisplayName("Reports the batch its worker still waited to send before a stop whose budget is spent returns")
         void testStopReportsTheBatchItsWorkerWaitedToSend() throws Exception {
             // given: a downstream system that never answers, its single slot held by a first request, and the
-            // worker waiting for that slot with the next batch in hand
+            // worker waiting for that slot with the next batch, which holds all it can
             var configuration = TestLogConfiguration.builder()
                     .flushThreshold(2)
                     .flushInterval(Duration.ofSeconds(10))
                     .maxConcurrentTransmissions(1)
+                    .maxPendingDocuments(2)
                     .closeTimeout(Duration.ofMillis(100)).build();
             var reported = new CopyOnWriteArrayList<Object>();
             var appender = new AbstractLogDeliveryAppender<>("appender-name", null, configuration) {
@@ -2647,7 +2791,7 @@ class AbstractLogDeliveryAppenderTest {
             }
             long deadlineNanos = System.nanoTime() + SECONDS.toNanos(5);
             while (appender.getMetrics().transmissionsInFlight() != 1 || appender.getMetrics().queuedEvents() != 0
-                    || appender.getMetrics().pendingDocuments() != 0) {
+                    || appender.getMetrics().pendingDocuments() != 2) {
                 assertThat(System.nanoTime()).as("The worker should be waiting for the slot by now").isLessThan(deadlineNanos);
                 sleep(1);
             }

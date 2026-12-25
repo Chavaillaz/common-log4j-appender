@@ -70,6 +70,8 @@ group holding them: a test added, renamed or removed changes this list too.
 - Flushes right after an urgent event even when the queue has no room for anything else
 - Flushes once for the urgent events waiting together, after the last event waiting, and not after the next one
 - Flushes after an urgent event even when the task of a periodic flush already run waits behind it
+- Leaves an urgent event to the periodic flush after a failed request, until one succeeds again
+- Flushes right after an urgent event while a rejected document waits for its retry
 - Does not flush for an event less severe than FlushLevel
 - Never flushes on severity alone while FlushLevel is left disabled
 
@@ -111,6 +113,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Closes the delivery within what processing the queued events left of the stop budget
 - Bounds the wait by CloseTimeout when Log4j2 leaves the timeout to the appender
 - Waits without bound when Log4j2 leaves the timeout to an appender whose CloseTimeout is unset
+- Takes the time chosen for a stop, or CloseTimeout for the 0 and the 50 ms Log4j2 passes when nobody chose one
 - Never keeps the JVM alive on its own once the application is done
 - Names its threads after the appender, telling two appenders apart in a thread dump
 - Ends its worker and its flush scheduler once stopped, leaving no thread behind
@@ -272,7 +275,7 @@ group holding them: a test added, renamed or removed changes this list too.
 #### Batching engine
 
 `BatcherTest`, `BatcherFuzzTest`, `PendingBatchTest`, `RejectedElementsTest`, `ChunkTest`, `BoundedTrimTest`,
-`BackoffPolicyTest`, `DurationsTest`, `ThreadFactoriesTest`
+`TransmissionTimeoutsTest`, `BackoffPolicyTest`, `DurationsTest`, `ThreadFactoriesTest`
 
 **Construction**
 
@@ -299,6 +302,11 @@ group holding them: a test added, renamed or removed changes this list too.
 - Never charges a failure streak to elements the requeue that carried it kept none of
 - Counts the failures of an element joining a failed one from its own first attempt
 - Keeps the failure streak of each element across the requests a batch is split into
+- Retries a batch at a pending limit once the backoff is over, its oldest element first, rather than discarding from it
+- Risks only the attempts of the oldest element of a batch at a pending limit while the transport stays down
+- Retries a batch at a pending limit at the pace of a backoff over a second although what failed was given up on
+- Spaces the retries of a batch at a pending limit out as they fail, up to a second, whichever element each carries
+- Waits a second at most for the answer to that oldest element, then leaves the others to the next flush
 
 **Unanswered transmissions**
 
@@ -308,6 +316,21 @@ group holding them: a test added, renamed or removed changes this list too.
 - Ignores the answer of a transmission coming after its timeout
 - Leaves a transmission answered in time alone, neither failed nor cancelled once its timeout elapses
 - Still ends what a transport does for a transmission a close gave up on, without handling it again
+- Fails transmissions not answered within their timeout although they hold every carrier thread
+- Runs its timeouts on a daemon platform thread, which the first transmission starts and the close ends
+- Still cancels the future of a transmission a close gave up on once its timeout elapses
+- Leaves no platform thread behind for a transmission a close gave up on, once its transport returned
+- Lets go of the elements of a transmission once it is answered, without waiting for its timeout
+- Runs each timeout once it elapsed, in order, except those cancelled before
+- Starts its thread with the first timeout, and ends it once closed with no transport being called
+- Leaves to a virtual thread the timeout of a transmission whose transport returned, once closed
+- Still runs the timeout of a transmission whose transport returned, once closed
+- Runs the timeouts left on its own thread as long as no virtual thread runs
+- Runs the timeout of a transmission that only gets to run once closed
+- Wakes its thread up for a transmission starting while none is in flight
+- Ends its thread, once closed, as soon as the last transport being called returns, or its transmission is answered
+- Goes on after a timeout that fails, or leaves its thread interrupted
+- Starts its thread with a later timeout when it could not with the first one
 - Waits for the answer for as long as it takes without a timeout, or with one that is not positive
 
 **Partly failed transmissions**
@@ -337,7 +360,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Fills a chunk up to the maximum request size exactly, cutting only past it
 - Sends an element larger than the maximum request size on its own rather than never at all
 - Sends elements measured at the largest size apart rather than adding them up past overflow
-- Measures each element once when splitting a batch, whatever the number of chunks
+- Measures each element once for the request taking it, and the one it is cut before once more
 - Sends a batch weighing the maximum pending size exactly, as it sends one past it
 - Discards the oldest elements once the pending batch weighs more than allowed while held off
 - Discards the oldest elements a failed request puts back past the maximum pending size
@@ -345,8 +368,28 @@ group holding them: a test added, renamed or removed changes this list too.
 - Discards the elements it set aside, oldest first, before those of the batch filling up behind them
 - Discards the elements it set aside first past the maximum pending size as well
 - Sends a batch filling a pending limit along with what is set aside, rather than discarding any of it
-- Discards the oldest of the elements a request rejected when the batch filled up meanwhile
+- Discards the oldest of the elements a request rejected when the batch filled up meanwhile, then sends it
 - Reports together the elements it set aside and those of the batch when it discards both at once
+
+**Batching while every transmission permit is taken**
+
+- Goes on filling the batch without holding up the thread adding to it, and sends it whole once a permit is free
+- Leaves a batch under its threshold pending once a permit is free
+- Sends a batch flushed meanwhile once a permit is free, however small, with what came since
+- Cuts the batch into a request at a time within the request limits, the last one under the threshold too
+- Holds up the thread filling the batch to a pending limit until it is sent, rather than discarding from it
+- Sends elements added together that exceed a pending limit on their own, whatever fails before they have a permit
+- Gives each free permit to a thread waiting for one, whose elements came first, rather than to the batch
+- Leaves what follows a flushed batch pending once that batch left with elements exceeding a pending limit
+- Holds up the thread filling the batch rather than discarding the rejected elements set aside
+- Holds up the thread filling the batch while what failed is given another try, rather than discarding from it
+- Holds up the thread filling the batch once the transport recovered, until it is within the pending limits again
+- Sends what a failure held off with every free permit once a request in flight is accepted
+- Leaves the batch to the next flush once the transmission it waits for fails, discarding the oldest past a limit
+- Keeps the elements a thread interrupted while waiting for room added, past a limit included
+- Discards the oldest elements once a thread interrupted already fills the batch further past a limit
+- Sends the batch a thread waits to leave when closed, and lets that thread go
+- Sends the rejected elements a flush made due in turn with the batch, those rejected since waiting for the next flush
 
 **Close**
 
@@ -375,6 +418,8 @@ group holding them: a test added, renamed or removed changes this list too.
 - Treats a measurement that throws as weightless instead of failing the pipeline
 - Retries a chunk whose transport threw an Error instead of leaking its transmission permit
 - Retries a chunk whose thread failed to start with an Error instead of leaking its permit
+- Keeps the elements in front of the batch when no thread could be started for them, rather than trying over and over
+- Keeps rejected elements set aside when no thread could be started to send them again
 - Notifies a discard on the calling thread when its own thread failed to start with an Error
 - Still requeues a failed chunk when the listener notified of that failure throws an Error
 - Still requeues a failed chunk when the backoff policy consulted for it throws an Error
@@ -412,6 +457,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Keeps the streaks of the elements behind a chunk whose runs leave out its last elements
 - Forgets the streaks of the elements a trim discards
 - Splits within the request limits, each chunk carrying the streaks of its own elements
+- Takes one request at a time, the elements it leaves keeping their size and their streaks
 - Hands each chunk over as an unmodifiable list of its own
 - Discards the oldest elements until the batch fits within the size given
 - Never counts a negative size once an element weighs more leaving than it did coming in
@@ -595,6 +641,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Takes as host the hostName of the configuration of Log4j2 unless Host is set, one it defines included
 - Hands what a stop reports to the appender nested in its element, which it starts and stops itself
 - Delivers every message logged right before the context stops with no shutdownTimeout set
+- Delivers every message logged right before the application calls LogManager.shutdown()
 
 **Plugin builder**
 
@@ -606,7 +653,9 @@ group holding them: a test added, renamed or removed changes this list too.
 - Converts with the converter its Converter attribute names, built with the configuration
 - Converts with the default converter, reporting why, when the one named cannot be created
 - Hands the documents dropped to its dead-letter appender as well as to the listener of its delivery
+- Hands each document dropped once to its dead-letter appender whatever listener the application sets
 - Reports a delivery taking no listener rather than leaving its dead-letter appender idle in silence
+- Declares every field Log4j2 sets by reflection, which a GraalVM native image would leave out
 - Requires a name, as every appender does
 
 #### As a packaged library
@@ -657,7 +706,8 @@ What an application or an implementer has to know, which the README or the Javad
   client. Converters, deliveries and listeners log through `StatusLogger.getLogger()`, and a configuration keeps
   the loggers of the client away from the appender.
 - **A blocking client waiting inside `synchronized` code pins its carrier thread** on Java 21 to 23. Four such
-  requests kept an unrelated virtual thread from running for 3.9 seconds with two processors.
+  requests kept an unrelated virtual thread from running for 3.9 seconds with two processors. Their timeout frees
+  the carriers, running on a platform thread, but a client ignoring the interruption as well keeps them.
 - **A stop killed by the platform before its report.** What is still pending is reported once the stop budget is
   spent: a budget longer than what the platform grants a stopping process (10 seconds for `docker stop`, 30 for
   Kubernetes) reports nothing during an outage. The default `CloseTimeout` of 5 seconds stays under both for one
@@ -685,9 +735,9 @@ What an application or an implementer has to know, which the README or the Javad
 - **Rejected documents are discarded first** once `MaxPendingDocuments` or `MaxPendingBytes` is reached, being the
   oldest, so that the documents a downstream system never accepts cost none of those it accepts.
 - **A request rejected down to its last document holds everything back,** as an outage does, nothing telling them
-  apart, a malformed document sent alone included: until the first flush after its backoff, or the first document
-  when not batching, unless a request still in flight is accepted before. Only the retry of rejected documents holds
-  nothing back.
+  apart, a malformed document sent alone included: until the first flush after its backoff, or sooner once the batch
+  is full, or the first document when not batching, unless a request still in flight is accepted before. Only the
+  retry of rejected documents holds nothing back.
 - **A transmission still in flight once closed** is reported as dropped, and may be delivered all the same.
 - **A converter reusing one document for every event.** The events `a`, `b` and `c` went out as `[c, c, c]`, and a
   partial failure rejecting one of them dropped all three. A converter returns a new document for every event.
@@ -698,6 +748,8 @@ What an application or an implementer has to know, which the README or the Javad
   listener returning at once.
 - **A stop waits for the last notifications of the listener,** whatever its budget.
 - **An event appended once the appender stopped** is reported on the thread logging it.
+- **A program with the Servlet API on its class path stopping no appender when it ends.** Log4j2 installs no shutdown
+  hook then, and what the appender holds is lost without a word. The README says what to add.
 - **A stop whose budget is spent, or that is interrupted, reports the queued events instead of sending them.** A
   thread already interrupted when it stops Log4j2 gives up waiting at once, as the `AsyncAppender` of Log4j2
   does.
@@ -732,6 +784,11 @@ The scenarios that can hurt, left for now, with what could be done about them.
   whole request without naming the document at fault, one invalid document among 1,000 cost 159 valid ones, at
   `FlushThreshold` 100 and `MaxConsecutiveFailures` 5. Splitting a request failing whole in halves on retry would
   isolate it. Elasticsearch and OpenSearch name the documents at fault, and are not concerned.
+- **A request the client gives up on too early is sent again just as big.** A system able to take 3,000 documents a
+  second, and sent 2,500, was 20 times slower for 4 seconds, behind a client waiting 2 seconds for each answer. It
+  never caught up afterwards: the requests, of thousands of documents by then, went on timing out, and more than
+  40,000 of 55,000 documents were given up on although it had taken them. With a `MaxRequestDocuments` of 500, none
+  timed out. Splitting a request failing whole in halves on retry would find such a limit by itself.
 - **Events logged by the threads of the appender come back to it.** Keeping out of the appender the events its
   worker and transmission threads log would stop the loops of converters, listeners and blocking clients in
   code, not those of a client logging on threads of its own.

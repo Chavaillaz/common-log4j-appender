@@ -9,15 +9,21 @@ import org.jspecify.annotations.Nullable;
  * How long a {@link Batcher} waits before retrying after a failed transmission, so that a downstream system
  * which is down, overloaded or rate-limiting is not hit again by the very traffic it is struggling with.
  * <p>
- * Consulted once per failed attempt, with the highest failure streak among the elements it puts back for a
- * retry ({@code 1} after their first failure). Holding off delays newly accumulated elements too: the point is
- * to stop sending for a while, not to reorder what is sent. The elements a transport rejected while it accepted
- * others of the same request wait on their own instead, everything else being sent meanwhile.
+ * Consulted after a failed attempt with the highest failure streak among the elements it puts back for a retry
+ * ({@code 1} after their first failure), or with how many attempts failed in a row for those of a batch at a pending
+ * limit, which carry another element each. Holding off delays newly accumulated elements too: the point is to stop
+ * sending for a while, not to reorder what is sent. The elements a transport rejected while it accepted others of the
+ * same request wait on their own instead, everything else being sent meanwhile.
  *
  * @see #exponential(Duration, Duration)
  */
 @FunctionalInterface
 public interface BackoffPolicy {
+
+    /**
+     * The policy {@link #none()} returns, which paces no retry, for the engine to leave them to the flushes.
+     */
+    BackoffPolicy NO_DELAY = consecutiveFailures -> 0L;
 
     /**
      * Never waits: a retry is attempted at the next opportunity (the next flush, or the next element with
@@ -26,7 +32,7 @@ public interface BackoffPolicy {
      * @return A policy that never delays a retry
      */
     static BackoffPolicy none() {
-        return consecutiveFailures -> 0L;
+        return NO_DELAY;
     }
 
     /**
@@ -61,8 +67,8 @@ public interface BackoffPolicy {
     /**
      * Computes how long to wait before the next transmission attempt.
      *
-     * @param consecutiveFailures The highest number of consecutive failed attempts among the elements put back
-     *                            for a retry, the one that just failed included, so at least {@code 1}
+     * @param consecutiveFailures The number of consecutive failed attempts, the one that just failed included, so
+     *                            at least {@code 1}
      * @return The delay in milliseconds, {@code 0} or less meaning "retry at the next opportunity"
      */
     long delayMillis(int consecutiveFailures);

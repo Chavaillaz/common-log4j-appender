@@ -106,13 +106,20 @@ The flow for a single log event is:
    `MaxPendingBytes`) first, or when the periodic flush runs every `FlushInterval`, the batch is due: if
    bigger than `MaxRequestDocuments` (or heavier than `MaxRequestBytes`), it is first split into chunks.
    Each chunk is handed to its own virtual thread, and the background thread resumes accumulating the next
-   batch, never waiting on the network. Up to `MaxConcurrentTransmissions` requests (4 by default) run at
-   the same time; beyond that, the background thread waits for a slot, so the downstream system is never
-   overwhelmed.
+   batch rather than waiting on the network. Up to `MaxConcurrentTransmissions` requests (4 by default) run at
+   the same time, so the downstream system is never overwhelmed. While as many do, their answers set the pace:
+   the batch goes on filling up, and is sent as soon as one of them ends, so that a slow system gets bigger
+   requests rather than falling behind. The background thread waits for a slot, the events queueing behind it,
+   only once the batch has reached `MaxPendingDocuments` (or `MaxPendingBytes`), or for every document with a
+   `FlushThreshold` of `1`, which accumulates nothing.
 5. A failed request's documents are put back in front of the batch and retried later instead of lost; a
    failing chunk retries independently of its siblings. Retries are delayed by an exponential backoff with
    jitter (`RetryBackoff`, up to `MaxRetryBackoff`), so a downstream system that is down, overloaded or
-   rate-limiting is not hit again at whatever rate logs happen to arrive. When it rejects only some documents
+   rate-limiting is not hit again at whatever rate logs happen to arrive. Once that delay is over, the next
+   flush retries them. A batch that is full by then does not wait for it: its oldest document is sent alone, the
+   background thread waiting a second at most for the answer, and the others follow as soon as it is accepted. As
+   long as such requests fail, the delay before the next one grows up to a second only (or `RetryBackoff`, if
+   longer), since a full batch loses documents until one gets through. When the system rejects only some documents
    of a request, these alone wait for such a delay, set aside until the first flush after it sends them again,
    in requests of their own, while everything else goes on being sent. Two safety nets bound how far this can
    go: while retries are held off, the pending batch never grows past `MaxPendingDocuments` (or
@@ -228,14 +235,18 @@ public class ExampleLogDelivery extends AbstractBatchLogDelivery<ExampleConfigur
 A request not answered within `TransmissionTimeout`, one minute by default, counts as failed: its slot is
 freed and its documents are retried, the thread still inside `sendBulk` is interrupted, and the future it
 returned is cancelled, an answer coming later being ignored. Give your client a shorter request timeout of its
-own, whose failure says more about what happened. With neither, a request never answered holds one of the
-`MaxConcurrentTransmissions` slots until the appender stops, and once such requests hold them all, the pipeline
-stalls, its queue discarding the oldest events meanwhile.
+own, whose failure says more about what happened, yet long enough for the biggest request to be answered (see
+`MaxRequestDocuments` in the [configuration reference](#configuration-reference)). With neither, a request never
+answered holds one of the `MaxConcurrentTransmissions` slots until the appender stops, and once such requests hold
+them all, the pipeline stalls, its queue discarding the oldest events meanwhile.
 
 On Java 21 to 23, a blocking client must not wait inside `synchronized` code, which keeps the virtual thread
 on its carrier thread: with two processors, four requests waiting that way on a slow downstream system keep
 every other virtual thread of the application from running for as long. Prefer an asynchronous client, or
-one blocking through the locks of `java.util.concurrent`.
+one blocking through the locks of `java.util.concurrent`. Such requests still time out, on a daemon platform
+thread, which frees their carrier threads, unless the client ignores the interruption as well: it then keeps them
+until it returns. The first request starts that thread. It ends when the appender stops or, with a client still
+blocked by then, once that request returns or times out.
 
 Every failed attempt is logged with its cause on Log4j2's status logger (see
 [Shutdown and failure handling](#shutdown-and-failure-handling)), so there is no need to log it again. A
@@ -359,6 +370,12 @@ nor, from Java 23 on, in one without:
 A project generating code with Lombok names it there too, a path named there replacing the lookup of the
 compiler rather than adding to it. On the module path, the project also declares the module shown under
 [Installation](#installation).
+
+A GraalVM native image also needs to be told of the fields of your builder, which Log4j2 sets by reflection.
+From Log4j2 2.25 on, the same processor path lists them too: give the compiler `-Alog4j.graalvm.groupId=...` and
+`-Alog4j.graalvm.artifactId=...`, those of your project, which name the file it writes. The JAR of this library
+lists the fields your builder inherits. The class a `Converter` attribute names is left to the application to
+declare.
 
 An application then configures the appender by the name of its plugin, with the attributes of its builder:
 
@@ -502,7 +519,8 @@ and the retention it is given:
 
 Declared there rather than among the other appenders, it is started and stopped by yours alone: Log4j2 stops
 the appenders of a configuration in no particular order, and could close the file before the last documents
-reached it. Your appender adds it to the listener of its delivery, which receives the documents as well.
+reached it. It gets them whatever the listener of your delivery, which receives them as well and which
+`setListener(...)` may replace at any time.
 `DeadLetterListener` hands the dropped documents to an appender you give it in code, to combine with your own
 listener (e.g. one that also records metrics) through `LogDeliveryListener.compose(...)`, which notifies each in
 turn, one failing not keeping the others from being notified.
@@ -526,7 +544,8 @@ alert or a metrics library, instead of only reacting to listener callbacks:
   queued one — an early warning before `onDocumentsDropped` actually fires.
 - `AbstractLogDeliveryAppender#getQueuedEventCount()` — how many events are currently in that queue, out of
   `MaxQueuedEvents`. The graduated version of the above: exported as a gauge, it shows the queue trending
-  towards full while there is still time to react.
+  towards full while there is still time to react. With a downstream system slower than the logs, the documents
+  pending grow first (see the metrics below).
 - `AbstractLogDeliveryAppender#getMetrics()` — a `DeliveryMetrics` snapshot of the whole pipeline: the events
   queued, the documents pending and their estimated size (under a byte limit), the requests in flight, as
   gauges, and the documents transmitted, the failed attempts and the documents dropped for whatever reason,
@@ -565,20 +584,20 @@ name, durations in milliseconds, along with `Converter`, the class name of the c
 | `Application`   | Name of the application generating the logs, included in every document. Defaults to `unknown`. |
 | `Host`          | Name of the host the application is running on, included in every document. Defaults to what `${hostName}` gives in the configuration of Log4j2, the name of the machine unless the configuration defines it (see [Build and configuration](#4-build-and-configuration)). |
 | `Environment`   | Name of the environment the application is running in, included in every document. Defaults to `local`. |
-| `FlushThreshold`| Number of accumulated documents that triggers a transmission. `1` sends every log individually (no batching). Defaults to `1`, an appender shipping logs over the network normally raising it. |
+| `FlushThreshold`| Number of accumulated documents that triggers a transmission, more being sent together while every slot is taken (see step 4 above). `1` sends every log individually (no batching). Defaults to `1`, an appender shipping logs over the network normally raising it. |
 | `FlushInterval` | Time between two periodic flushes, so that documents aren't delayed indefinitely under low traffic: a batch under `FlushThreshold`, documents stacked while `RetryBackoff` holds off transmissions, and those a failed transmission put back, all waiting for the next log otherwise. Rejected documents are only sent again by a flush, so up to that time after their delay is over (see step 5 above). Defaults to `5s`; at least `1ms`. |
-| `FlushLevel` | Minimum severity (e.g. `WARN`) that triggers an immediate flush of the whole current batch, along with the events already queued behind that one, instead of waiting for `FlushThreshold`/`FlushInterval`: a burst of severe events shares its requests rather than taking one each. Defaults to unset, disabling this behavior. |
+| `FlushLevel` | Minimum severity (e.g. `WARN`) that triggers an immediate flush of the whole current batch, along with the events already queued behind that one, instead of waiting for `FlushThreshold`/`FlushInterval`: a burst of severe events shares its requests rather than taking one each. After a failed request, such an event waits for the periodic flush like any other (see step 5 above), up to `FlushInterval` even if the downstream system is back sooner, rather than using up the attempts `MaxConsecutiveFailures` allows. Defaults to unset, disabling this behavior. |
 | `MaxConcurrentTransmissions` | Maximum number of requests transmitted at the same time (see step 4 above). Defaults to `4`. |
 | `TransmissionTimeout` | Maximum time a request waits for its answer before it counts as failed: its slot is freed and its documents are retried, an answer coming later being ignored (see [Delivery](#2-delivery)). Kept above the request timeout of the client, whose own failure says more. Defaults to `1min`; `null`, or `0` as an attribute, waits indefinitely. |
-| `MaxPendingDocuments` | Maximum documents a pending batch can hold in memory, along with the rejected ones waiting for their retry: reaching it sends the batch as `FlushThreshold` does. Past it, the oldest are discarded, the rejected ones first, then those of the batch while retries are held off (see step 5 above). Independent of `MaxRequestDocuments`. Defaults to `10'000`. |
-| `MaxRequestDocuments` | Maximum documents sent together in a single request; a bigger batch is split into chunks of that size (see step 4 above), each retried independently. Defaults to unbounded (no chunking); set to match a downstream system's per-request limit. |
+| `MaxPendingDocuments` | Maximum documents a pending batch can hold in memory, along with the rejected ones waiting for their retry: reaching it sends the batch as `FlushThreshold` does, and after a failed request as soon as the delay of `RetryBackoff` is over rather than with the next flush. Past it, the oldest are discarded, the rejected ones first, then those of the batch while retries are held off (see step 5 above). Independent of `MaxRequestDocuments`. Defaults to `10'000`. |
+| `MaxRequestDocuments` | Maximum documents sent together in a single request; a bigger batch is split into chunks of that size (see step 4 above), each retried independently. Defaults to unbounded (no chunking), a request then holding up to `MaxPendingDocuments` documents when the downstream system is slow, or back after an outage. Set it to match its per-request limit, and low enough for it to answer `MaxConcurrentTransmissions` such requests at once within the request timeout of your client: a request timing out is sent again just as big, which a slow system may never catch up with. |
 | `MaxPendingBytes` | Maximum estimated size a pending batch can hold in memory, which it bounds exactly as `MaxPendingDocuments` does by count. Defaults to unbounded. |
 | `MaxRequestBytes` | Maximum estimated size of a single request; a heavier batch is split into chunks that each stay under it. Usually the limit that actually matters — Elasticsearch and OpenSearch reject a bulk over `http.max_content_length` by payload size, not document count. Defaults to unbounded. |
 | `MaxConsecutiveFailures` | Maximum consecutive failed attempts for the same documents before they are discarded instead of retried again (see step 5 above). Defaults to `5`; `2147483647` retries for good in practice. |
 | `MaxQueuedEvents` | Maximum logging events queued awaiting conversion and batching by the background thread; the oldest is discarded past that to make room for a new one. Defaults to `10'000`. |
-| `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to `1s`; `0` disables it, retrying at the next opportunity. |
-| `MaxRetryBackoff` | Cap the delay above never grows past. Defaults to `30s`. |
-| `CloseTimeout` | Maximum time the delivery waits, while closing, for in-flight transmissions to complete before giving up and reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `null` waits indefinitely. |
+| `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to `1s`; `0` disables it, retrying with the next flush, or with the next log when each is sent individually. |
+| `MaxRetryBackoff` | Cap the delay above never grows past, lower for a full batch (see step 5 above). Defaults to `30s`. |
+| `CloseTimeout` | Maximum time the delivery waits, while closing, for in-flight transmissions to complete before giving up and reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, and always for `LogManager.shutdown()`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `null` waits indefinitely. |
 
 `Application`, `Host` and `Environment` come from `LogConfiguration` itself; everything else is a component
 of the `DeliveryOptions` it returns, all with usable defaults.
@@ -608,6 +627,10 @@ never called while both limits are left unbounded, so a delivery that does not u
 measuring. A document larger than `MaxRequestBytes` on its own is still sent alone, since there is no way
 to split it further.
 
+The requests in flight come on top of what is pending: up to `MaxConcurrentTransmissions` of them, each as big
+as the pending batch can get unless `MaxRequestDocuments` or `MaxRequestBytes` bounds it. The settings above thus
+allow 4 x 50 MiB in flight along with 64 MiB pending.
+
 ## Shutdown and failure handling
 
 - **Shutdown:** stopping the appender stops accepting new logs, waits for already-accepted ones to be
@@ -615,7 +638,10 @@ to split it further.
   emitted just before shutdown aren't lost. That last flush also sends the rejected documents still waiting for
   their retry, whatever is left of their delay. Both waits share one budget: the `shutdownTimeout` attribute (in
   milliseconds) of the root `<Configuration>` element of your Log4j2 configuration or, while it is left at
-  its default of `0` (also what a reconfiguration passes), `CloseTimeout`. The delivery is closed within
+  its default of `0` (also what a reconfiguration passes), `CloseTimeout`. `LogManager.shutdown()` gets
+  `CloseTimeout` whatever `shutdownTimeout` says: Log4j2 then passes 50 ms, which nobody chose and which the
+  first request of a client outlasts. A `shutdownTimeout` of exactly `50` can't be told apart from it, so set
+  another value, `49` for instance, to really stop within 50 ms. The delivery is closed within
   what the accepted logs left of it, so a downstream system that accepts a connection and then never
   answers can't hold up the JVM past that budget. Anything still pending once it is spent — events still
   queued or waiting to be reported, a batch still waiting for a transmission slot, a failing final
@@ -629,6 +655,15 @@ to split it further.
   appenders one after the other, each with the whole budget, and the budgets of several appenders add
   up: two of them with the default take 10 seconds during an outage, so it is their sum that must stay under
   the kill. A process killed while the stop still waits reports none of what is pending.
+- **Servlet API on the class path:** Log4j2 then takes the application for one its servlet container stops, and
+  installs no shutdown hook. Nothing stops the appender when the JVM ends, and the events it still holds are
+  neither sent nor reported as dropped. In a servlet container, add `org.apache.logging.log4j:log4j-jakarta-web`, in
+  the version of your Log4j2, which stops the appenders along with the web application: without it, their threads
+  outlive that application as well. It gives each of them 30 seconds, whatever `shutdownTimeout` and `CloseTimeout`
+  say, unless the context parameter `log4j.stop.timeout` sets another number of seconds. In any other program, one
+  embedding its server included, put `log4j2.shutdownHookEnabled = true` in a `log4j2.component.properties` file on
+  the class path, or end with `LogManager.shutdown()`. A Spring Boot application started by its `main` method needs
+  neither, Spring Boot stopping Log4j2 itself.
 - **Failures:** if `sendBulk` completes its future with `TransmissionResult.failure(...)` (or throws, or
   the future completes exceptionally, or not within `TransmissionTimeout`), the batch is kept and retried later
   instead of lost, up to the
@@ -713,11 +748,12 @@ each run.
 
 ### Releasing
 
-A release is made by the maintainer, from a clean working tree: `sh release.sh` asks for the version, sets it
-in the POM and in the dependency this page shows, and pushes that commit as a tag of the same name. `master`
-then takes the README naming the new version, and moves to the next minor version, such as `2.2.0-SNAPSHOT`
-after `2.1.0`, unless it builds a later one already, each in a commit of its own to push with the next ones:
-Maven sorts the snapshot of a version before its release.
+A release is made by the maintainer, from a clean working tree of `master` as it is on GitHub, or of the branch
+of an earlier version (such as `2.2.x`): `sh release.sh` asks for the version, sets it in the POM and in the
+dependency this page shows, and pushes that commit as a tag of the same name. `master` then takes the README
+naming the new version, and moves to the next minor version, such as `2.2.0-SNAPSHOT` after `2.1.0`, unless it
+builds a later one already, each in a commit of its own to push before the next release: Maven sorts the
+snapshot of a version before its release.
 Publishing a GitHub release for that tag then starts the [workflow](.github/workflows/maven-publish.yml)
 building, signing and publishing the artifacts to Maven Central, and publishing the JAR to GitHub Packages. The
 same workflow publishes the snapshot of `master` to GitHub Packages once the code quality checks pass on a push,
