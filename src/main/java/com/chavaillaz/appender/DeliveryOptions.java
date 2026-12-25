@@ -200,8 +200,11 @@ public final class DeliveryOptions {
     /**
      * Maximum number of documents the pending batch holds while waiting to be (re)transmitted, the oldest ones
      * being discarded past it while transmissions are held off after a failure. A batch reaching it otherwise is
-     * transmitted, as if it reached {@link #flushThreshold()}. The rejected documents set aside until their retry
-     * count too, and are discarded first. Defaults to {@code 10'000}; at least {@code 1}.
+     * transmitted, as if it reached {@link #flushThreshold()}. After a failure, it is transmitted once the delay of
+     * {@link #retryBackoff()} is over, its oldest document first and the others once that one is accepted, where a
+     * smaller batch waits for the next flush. As long as such a request of one document fails, the delay before the
+     * next one grows up to a second only, or up to {@link #retryBackoff()} if longer. The rejected documents set aside
+     * until their retry count too, and are discarded first. Defaults to {@code 10'000}; at least {@code 1}.
      *
      * @return The maximum number of pending documents
      */
@@ -272,7 +275,8 @@ public final class DeliveryOptions {
      * {@link #maxRetryBackoff()}, each delay being drawn at random up to that value, so that instances losing
      * the same system do not retry in lockstep. Newly accumulated documents are held back too while it is in
      * effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to one
-     * second; {@link Duration#ZERO} disables it, and it cannot be negative.
+     * second; {@link Duration#ZERO} disables it, leaving the retry of a batch, however full, to the next flush, and it
+     * cannot be negative.
      *
      * @return The base retry delay
      */
@@ -281,8 +285,8 @@ public final class DeliveryOptions {
     }
 
     /**
-     * Cap of the delay described by {@link #retryBackoff()}, ignored if smaller than it. Defaults to thirty
-     * seconds; it cannot be negative.
+     * Cap of the delay described by {@link #retryBackoff()}, ignored if smaller than it, and lower for a batch that is
+     * full (see {@link #maxPendingDocuments()}). Defaults to thirty seconds; it cannot be negative.
      *
      * @return The maximum retry delay
      */

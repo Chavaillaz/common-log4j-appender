@@ -299,6 +299,11 @@ group holding them: a test added, renamed or removed changes this list too.
 - Never charges a failure streak to elements the requeue that carried it kept none of
 - Counts the failures of an element joining a failed one from its own first attempt
 - Keeps the failure streak of each element across the requests a batch is split into
+- Retries a batch at a pending limit once the backoff is over, its oldest element first, rather than discarding from it
+- Risks only the attempts of the oldest element of a batch at a pending limit while the transport stays down
+- Retries a batch at a pending limit at the pace of a backoff over a second although what failed was given up on
+- Spaces the retries of a batch at a pending limit out as they fail, up to a second, whichever element each carries
+- Waits a second at most for the answer to that oldest element, then leaves the others to the next flush
 
 **Unanswered transmissions**
 
@@ -360,6 +365,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Leaves what follows a flushed batch pending once that batch left with elements exceeding a pending limit
 - Holds up the thread filling the batch rather than discarding the rejected elements set aside
 - Holds up the thread filling the batch while what failed is given another try, rather than discarding from it
+- Holds up the thread filling the batch once the transport recovered, until it is within the pending limits again
 - Leaves the batch to the next flush once the transmission it waits for fails, discarding the oldest past a limit
 - Keeps the elements a thread interrupted while waiting for room added, past a limit included
 - Discards the oldest elements once a thread interrupted already fills the batch further past a limit
@@ -703,9 +709,9 @@ What an application or an implementer has to know, which the README or the Javad
 - **Rejected documents are discarded first** once `MaxPendingDocuments` or `MaxPendingBytes` is reached, being the
   oldest, so that the documents a downstream system never accepts cost none of those it accepts.
 - **A request rejected down to its last document holds everything back,** as an outage does, nothing telling them
-  apart, a malformed document sent alone included: until the first flush after its backoff, or the first document
-  when not batching, unless a request still in flight is accepted before. Only the retry of rejected documents holds
-  nothing back.
+  apart, a malformed document sent alone included: until the first flush after its backoff, or sooner once the batch
+  is full, or the first document when not batching, unless a request still in flight is accepted before. Only the
+  retry of rejected documents holds nothing back.
 - **A transmission still in flight once closed** is reported as dropped, and may be delivered all the same.
 - **A converter reusing one document for every event.** The events `a`, `b` and `c` went out as `[c, c, c]`, and a
   partial failure rejecting one of them dropped all three. A converter returns a new document for every event.
