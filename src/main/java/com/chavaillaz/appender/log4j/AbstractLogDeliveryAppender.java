@@ -369,8 +369,8 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * Starts the dead-letter appender, if any, and adds the listener handing it the dropped documents to the
-     * one of the delivery, which every document dropped reaches, those this appender discards included.
+     * Starts the dead-letter appender, if any, and has the delivery hand it every document dropped, those this
+     * appender discards included, whatever its listener.
      *
      * @param handler The delivery just created
      */
@@ -383,11 +383,7 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
             deadLetters.start();
         }
         if (handler instanceof AbstractBatchLogDelivery<?> delivery) {
-            LogDeliveryListener listener = delivery.getListener();
-            DeadLetterListener deadLetterListener = new DeadLetterListener(deadLetters);
-            delivery.setListener(listener == LogDeliveryListener.NOOP
-                    ? deadLetterListener
-                    : LogDeliveryListener.compose(listener, deadLetterListener));
+            delivery.setDeadLetterListener(new DeadLetterListener(deadLetters));
         } else {
             error("The delivery " + handler.getClass().getName() + " takes no listener: the documents it drops "
                     + "will not reach the dead-letter appender " + deadLetters.getName());
@@ -537,10 +533,10 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * Reports discarded events to the listener of the delivery in one notification, on the calling thread: the
-     * one of {@link #discardReporter}, or the one stopping this appender. A listener saving them usually pays
-     * per call, and a stop timing out abandons up to a full queue at once. They are converted by
-     * {@link #defaultConverter}, and only for a listener other than {@link LogDeliveryListener#NOOP}.
+     * Reports discarded events to the listener of the delivery and to the dead-letter appender in one notification,
+     * on the calling thread: the one of {@link #discardReporter}, or the one stopping this appender. A listener
+     * saving them usually pays per call, and a stop timing out abandons up to a full queue at once. They are
+     * converted by {@link #defaultConverter}, and only when one of the two is there to receive them.
      *
      * @param events The logging events being discarded
      * @param reason A short, human-readable explanation of why they were discarded
@@ -552,7 +548,10 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
         }
         try {
             LogDeliveryListener listener = handler.getListener();
-            if (listener == LogDeliveryListener.NOOP) {
+            LogDeliveryListener deadLetterListener = handler instanceof AbstractBatchLogDelivery<?> delivery
+                    ? delivery.getDeadLetterListener()
+                    : LogDeliveryListener.NOOP;
+            if (listener == LogDeliveryListener.NOOP && deadLetterListener == LogDeliveryListener.NOOP) {
                 // Nothing would read the documents, not worth converting, stack traces included
                 return;
             }
@@ -564,7 +563,8 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
                 }
             }
             if (!documents.isEmpty()) {
-                listener.onDocumentsDropped(List.copyOf(documents), reason);
+                LogDeliveryListener.compose(listener, deadLetterListener)
+                        .onDocumentsDropped(List.copyOf(documents), reason);
             }
         } catch (Throwable e) {
             // Throwable: a listener failing must not end the thread reporting, nor escape a stop

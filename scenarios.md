@@ -634,6 +634,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Converts with the converter its Converter attribute names, built with the configuration
 - Converts with the default converter, reporting why, when the one named cannot be created
 - Hands the documents dropped to its dead-letter appender as well as to the listener of its delivery
+- Hands each document dropped once to its dead-letter appender whatever listener the application sets
 - Reports a delivery taking no listener rather than leaving its dead-letter appender idle in silence
 - Requires a name, as every appender does
 

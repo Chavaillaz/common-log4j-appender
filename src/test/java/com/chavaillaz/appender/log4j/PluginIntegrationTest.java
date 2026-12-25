@@ -40,6 +40,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.chavaillaz.appender.DeliveryOptions;
 import com.chavaillaz.appender.LogDelivery;
@@ -456,6 +458,64 @@ class PluginIntegrationTest {
             assertThat(deadLetters.isStopped()).isTrue();
         }
 
+        @ParameterizedTest(name = "one {0}")
+        @ValueSource(strings = {"removed", "replaced", "composed with getListener()"})
+        @DisplayName("Hands each document dropped once to its dead-letter appender whatever listener the application sets")
+        void testDeadLettersDoNotDependOnTheListener(String listener) {
+            // given: a running appender discarding an event it fails to convert, and whose delivery gives up on a
+            // document at its first failure
+            var deadLetters = new RecordingAppender("DeadLetters", null);
+            var appender = new ListeningAppender(new OptionsBuilder(DeliveryOptions.defaults())
+                    .setName("Listening")
+                    .setDeadLetterAppender(deadLetters)) {
+                @Override
+                protected LogConverter getLogConverter() {
+                    return event -> {
+                        if (event.getMessage().getFormattedMessage().equals("not converted")) {
+                            throw new IllegalStateException("Expected by the test");
+                        }
+                        return super.getLogConverter().convert(event);
+                    };
+                }
+            };
+            appender.start();
+
+            // and: an application setting a listener of its own on that delivery
+            var delivery = (AbstractBatchLogDelivery<?>) appender.getLogDeliveryHandler();
+            var observed = new CopyOnWriteArrayList<Object>();
+            var added = new LogDeliveryListener() {
+                @Override
+                public void onDocumentsDropped(List<Map<String, Object>> documents, String reason) {
+                    documents.forEach(document -> observed.add(document.get("logmessage")));
+                }
+            };
+            delivery.setListener(switch (listener) {
+                case "removed" -> null;
+                case "replaced" -> added;
+                default -> LogDeliveryListener.compose(delivery.getListener(), added);
+            });
+
+            // when
+            for (String message : List.of("given up", "not converted")) {
+                appender.append(Log4jLogEvent.newBuilder()
+                        .setLoggerName("test")
+                        .setLevel(Level.INFO)
+                        .setMessage(new SimpleMessage(message))
+                        .build());
+            }
+            appender.stop(5, SECONDS);
+
+            // then
+            assertThat(deadLetters.lines()).hasSize(2)
+                    .anySatisfy(line -> assertThat(line).contains("\"logmessage\":\"given up\""))
+                    .anySatisfy(line -> assertThat(line).contains("\"logmessage\":\"not converted\""));
+            if (listener.equals("removed")) {
+                assertThat(observed).isEmpty();
+            } else {
+                assertThat(observed).containsExactlyInAnyOrder("given up", "not converted");
+            }
+        }
+
         @Test
         @DisplayName("Reports a delivery taking no listener rather than leaving its dead-letter appender idle in silence")
         void testDeliveryTakingNoListenerIsReported() {
@@ -527,7 +587,7 @@ class PluginIntegrationTest {
      * An appender whose delivery refuses every request, giving up on a document at its first failure, and has a
      * listener of its own recording the documents dropped.
      */
-    static final class ListeningAppender extends AbstractLogDeliveryAppender<TestLogConfiguration> {
+    static class ListeningAppender extends AbstractLogDeliveryAppender<TestLogConfiguration> {
 
         final List<Map<String, Object>> dropped = new CopyOnWriteArrayList<>();
 

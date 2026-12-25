@@ -510,7 +510,8 @@ and the retention it is given:
 
 Declared there rather than among the other appenders, it is started and stopped by yours alone: Log4j2 stops
 the appenders of a configuration in no particular order, and could close the file before the last documents
-reached it. Your appender adds it to the listener of its delivery, which receives the documents as well.
+reached it. It gets them whatever the listener of your delivery, which receives them as well and which
+`setListener(...)` may replace at any time.
 `DeadLetterListener` hands the dropped documents to an appender you give it in code, to combine with your own
 listener (e.g. one that also records metrics) through `LogDeliveryListener.compose(...)`, which notifies each in
 turn, one failing not keeping the others from being notified.
