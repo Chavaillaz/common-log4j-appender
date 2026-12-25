@@ -741,6 +741,8 @@ What an application or an implementer has to know, which the README or the Javad
   listener returning at once.
 - **A stop waits for the last notifications of the listener,** whatever its budget.
 - **An event appended once the appender stopped** is reported on the thread logging it.
+- **A program with the Servlet API on its class path stopping no appender when it ends.** Log4j2 installs no shutdown
+  hook then, and what the appender holds is lost without a word. The README says what to add.
 - **A stop whose budget is spent, or that is interrupted, reports the queued events instead of sending them.** A
   thread already interrupted when it stops Log4j2 gives up waiting at once, as the `AsyncAppender` of Log4j2
   does.
