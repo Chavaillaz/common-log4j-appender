@@ -37,6 +37,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -64,6 +65,8 @@ import org.jspecify.annotations.Nullable;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.chavaillaz.appender.DeadLetterListener;
 import com.chavaillaz.appender.DeliveryHealth;
@@ -2077,6 +2080,34 @@ class AbstractLogDeliveryAppenderTest {
             // which let a stop take twice as long as the shutdownTimeout Log4j2 was configured with
             assertThat(events.stream().filter("send"::equals).count()).isEqualTo(5);
             assertClosedWithin(appender, Duration.ofMillis(800));
+        }
+
+        @ParameterizedTest(name = "{0} {1}: {2}")
+        @CsvSource({
+                "0, MILLISECONDS, false",
+                "50, MILLISECONDS, false",
+                "50000, MICROSECONDS, false",
+                "49, MILLISECONDS, true",
+                "51, MILLISECONDS, true",
+                "50, SECONDS, true"})
+        @DisplayName("Takes the time chosen for a stop, or CloseTimeout for the 0 and the 50 ms Log4j2 passes when nobody chose one")
+        void testStopTakesCloseTimeoutUnlessATimeWasChosen(long timeout, TimeUnit unit, boolean chosen) {
+            // given
+            var configuration = TestLogConfiguration.builder()
+                    .closeTimeout(Duration.ofHours(1)).build();
+            var appender = new RecordingLogDeliveryAppender("appender-name", null, configuration, new CopyOnWriteArrayList<>(), 0);
+            appender.start();
+
+            // when: stopped with nothing to wait for, which leaves nearly all of its time to the delivery
+            appender.stop(timeout, unit);
+
+            // then
+            if (chosen) {
+                assertClosedWithin(appender, Duration.of(timeout, unit.toChronoUnit()));
+            } else {
+                assertThat(appender.getCloseTimeouts()).singleElement()
+                        .satisfies(remaining -> assertThat(remaining).isGreaterThan(Duration.ofMinutes(30)));
+            }
         }
 
         /**

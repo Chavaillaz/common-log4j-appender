@@ -313,12 +313,12 @@ public final class DeliveryOptions {
     /**
      * Maximum time closing a delivery waits for the transmissions in flight, its final flush included, before
      * reporting what is still pending through {@link LogDeliveryListener#onDocumentsDropped(List, String)}.
-     * While the {@code shutdownTimeout} of the Log4j2 configuration is left at {@code 0}, also the budget of a
-     * whole appender stop: the events it accepted are processed first, and its delivery closed within what they
-     * left. Defaults to five seconds, so that the platform running the application, which kills a process
-     * taking longer to stop (after 10 seconds for Docker, 30 for Kubernetes), lets it report what is still
-     * pending, the budgets of several appenders adding up as Log4j2 stops them one after the other;
-     * {@code null} waits indefinitely, and it cannot be negative.
+     * While the {@code shutdownTimeout} of the Log4j2 configuration is left at {@code 0}, and whatever it says for
+     * {@code LogManager.shutdown()}, also the budget of a whole appender stop: the events it accepted are processed
+     * first, and its delivery closed within what they left. Defaults to five seconds, so that the platform running
+     * the application, which kills a process taking longer to stop (after 10 seconds for Docker, 30 for
+     * Kubernetes), lets it report what is still pending, the budgets of several appenders adding up as Log4j2 stops
+     * them one after the other; {@code null} waits indefinitely, and it cannot be negative.
      *
      * @return The close timeout, or {@code null} to wait indefinitely
      */

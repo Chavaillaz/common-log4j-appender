@@ -113,6 +113,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Closes the delivery within what processing the queued events left of the stop budget
 - Bounds the wait by CloseTimeout when Log4j2 leaves the timeout to the appender
 - Waits without bound when Log4j2 leaves the timeout to an appender whose CloseTimeout is unset
+- Takes the time chosen for a stop, or CloseTimeout for the 0 and the 50 ms Log4j2 passes when nobody chose one
 - Never keeps the JVM alive on its own once the application is done
 - Names its threads after the appender, telling two appenders apart in a thread dump
 - Ends its worker and its flush scheduler once stopped, leaving no thread behind
@@ -621,6 +622,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Takes as host the hostName of the configuration of Log4j2 unless Host is set, one it defines included
 - Hands what a stop reports to the appender nested in its element, which it starts and stops itself
 - Delivers every message logged right before the context stops with no shutdownTimeout set
+- Delivers every message logged right before the application calls LogManager.shutdown()
 
 **Plugin builder**
 

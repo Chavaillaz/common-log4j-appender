@@ -19,6 +19,7 @@ import java.util.function.BiConsumer;
 import java.util.stream.IntStream;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.core.ErrorHandler;
 import org.apache.logging.log4j.core.LogEvent;
@@ -27,6 +28,7 @@ import org.apache.logging.log4j.core.config.builder.api.AppenderComponentBuilder
 import org.apache.logging.log4j.core.config.builder.api.ConfigurationBuilder;
 import org.apache.logging.log4j.core.config.builder.api.ConfigurationBuilderFactory;
 import org.apache.logging.log4j.core.config.builder.impl.BuiltConfiguration;
+import org.apache.logging.log4j.core.impl.ContextAnchor;
 import org.apache.logging.log4j.core.impl.Log4jLogEvent;
 import org.apache.logging.log4j.core.util.NetUtils;
 import org.apache.logging.log4j.message.SimpleMessage;
@@ -181,6 +183,31 @@ class PluginIntegrationTest {
         assertThat(PluginIntegrationTestAppender.RECEIVED_DOCUMENTS)
                 .extracting(document -> document.get("logmessage"))
                 .containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    @DisplayName("Delivers every message logged right before the application calls LogManager.shutdown()")
+    void testLogManagerShutdownDeliversEveryLoggedMessage() {
+        // given: a request taking longer than the 50 ms Log4j2 gives a stop when nobody chose a time for it
+        Logger logger = startContext(100, 200);
+        for (int i = 0; i < 10; i++) {
+            logger.info("message {}", i);
+        }
+
+        // when: shut down as an application does it, for the context of this test rather than for the one the
+        // class loader of the caller has
+        ContextAnchor.THREAD_CONTEXT.set(context);
+        try {
+            LogManager.shutdown(true);
+        } finally {
+            ContextAnchor.THREAD_CONTEXT.remove();
+        }
+
+        // then
+        assertThat(context.isStopped()).isTrue();
+        assertThat(PluginIntegrationTestAppender.RECEIVED_DOCUMENTS)
+                .extracting(document -> document.get("logmessage"))
+                .containsExactlyInAnyOrderElementsOf(IntStream.range(0, 10).mapToObj(i -> "message " + i).toList());
     }
 
     /**

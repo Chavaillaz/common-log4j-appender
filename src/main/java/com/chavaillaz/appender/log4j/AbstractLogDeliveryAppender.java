@@ -1,5 +1,6 @@
 package com.chavaillaz.appender.log4j;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 import java.time.Duration;
@@ -18,6 +19,7 @@ import org.apache.logging.log4j.core.Filter;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.selector.ContextSelector;
 import org.apache.logging.log4j.core.util.Constants;
 import org.apache.logging.log4j.message.AsynchronouslyFormattable;
 import org.apache.logging.log4j.message.Message;
@@ -709,7 +711,9 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
      * @param timeout  The maximum time the whole stop may take, or {@code 0} or less for
      *                 {@link DeliveryOptions#closeTimeout()} instead: Log4j2 passes {@code 0} when its
      *                 {@code shutdownTimeout} is left unset, and on every reconfiguration, meaning each appender
-     *                 uses its own default
+     *                 uses its own default. So it does for the {@link ContextSelector#DEFAULT_STOP_TIMEOUT} of
+     *                 50 ms, which {@code LogManager.shutdown()} passes whatever the configuration says, and which
+     *                 the first request of a client outlasts: 50 ms chosen on purpose cannot be told apart
      * @param timeUnit The unit of {@code timeout}
      * @return Always {@code true}
      */
@@ -718,7 +722,9 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
         // From the start, as the appenders of Log4j2 do, rather than started for as long as the stop takes
         setStopping();
         long startNanos = System.nanoTime();
-        long budgetNanos = timeout > 0 ? timeUnit.toNanos(timeout) : defaultStopTimeoutNanos();
+        boolean chosen = timeout > 0
+                && timeUnit.toNanos(timeout) != MILLISECONDS.toNanos(ContextSelector.DEFAULT_STOP_TIMEOUT);
+        long budgetNanos = chosen ? timeUnit.toNanos(timeout) : defaultStopTimeoutNanos();
         try {
             // No more flushes nor events, and the queued ones processed, so that closing the handler flushes them.
             // Those still queued once the budget is spent, or the wait interrupted, are reported in one notification
@@ -765,7 +771,7 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * How long {@link #stop(long, TimeUnit)} may take when Log4j2 leaves it to the appender:
+     * How long {@link #stop(long, TimeUnit)} may take when nobody chose a time for it:
      * {@link DeliveryOptions#closeTimeout()}.
      *
      * @return The time to wait in nanoseconds, {@link Long#MAX_VALUE} to wait indefinitely
