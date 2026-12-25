@@ -239,8 +239,23 @@
                     <execution>
                         <id>default-compile</id>
                         <configuration>
+                            <!-- Lists the fields of the builder that Log4j2 sets by reflection, which a GraalVM native
+                                 image leaves out unless told. For the main classes only: Log4j2 2.24 does not have
+                                 this processor, and the tests are compiled with it too -->
+                            <annotationProcessorPaths>
+                                <path>
+                                    <groupId>org.apache.logging.log4j</groupId>
+                                    <artifactId>log4j-core</artifactId>
+                                    <version>${log4j.version}</version>
+                                </path>
+                            </annotationProcessorPaths>
+                            <annotationProcessors>
+                                <annotationProcessor>org.apache.logging.log4j.core.config.plugins.processor.GraalVmProcessor</annotationProcessor>
+                            </annotationProcessors>
                             <compilerArgs>
                                 <arg>-Xlint:all,-processing,-classfile</arg>
+                                <arg>-Alog4j.graalvm.groupId=${project.groupId}</arg>
+                                <arg>-Alog4j.graalvm.artifactId=${project.artifactId}</arg>
                             </compilerArgs>
                         </configuration>
                     </execution>
