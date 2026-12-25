@@ -243,7 +243,10 @@ them all, the pipeline stalls, its queue discarding the oldest events meanwhile.
 On Java 21 to 23, a blocking client must not wait inside `synchronized` code, which keeps the virtual thread
 on its carrier thread: with two processors, four requests waiting that way on a slow downstream system keep
 every other virtual thread of the application from running for as long. Prefer an asynchronous client, or
-one blocking through the locks of `java.util.concurrent`.
+one blocking through the locks of `java.util.concurrent`. Such requests still time out, on a daemon platform
+thread, which frees their carrier threads, unless the client ignores the interruption as well: it then keeps them
+until it returns. The first request starts that thread. It ends when the appender stops or, with a client still
+blocked by then, once that request returns or times out.
 
 Every failed attempt is logged with its cause on Log4j2's status logger (see
 [Shutdown and failure handling](#shutdown-and-failure-handling)), so there is no need to log it again. A

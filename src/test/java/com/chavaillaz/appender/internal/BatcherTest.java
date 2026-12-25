@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.status.StatusData;
@@ -985,6 +986,130 @@ class BatcherTest {
             assertThat(interrupted.await(2, SECONDS)).as("The blocked transport should have been interrupted").isTrue();
             assertThat(failures).isEmpty();
             assertThat(dropped).containsExactly("a");
+        }
+
+        @Test
+        @DisplayName("Fails transmissions not answered within their timeout although they hold every carrier thread")
+        void testTimeoutsNeedNoCarrierThread() throws Exception {
+            // given: a client waiting for good inside synchronized code, which on Java 21 to 23 holds the carrier of
+            // its virtual thread, and more requests at once than there are carriers
+            int requests = 8 * Runtime.getRuntime().availableProcessors();
+            var release = new CountDownLatch(1);
+            var dropped = new CountDownLatch(requests);
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .maxRequestElements(1)
+                    .maxConcurrentTransmissions(requests)
+                    .maxConsecutiveFailures(1)
+                    .transmissionTimeout(Duration.ofMillis(50))
+                    .transport(elements -> {
+                        Object client = new Object();
+                        synchronized (client) {
+                            try {
+                                release.await();
+                            } catch (InterruptedException e) {
+                                // Timed out
+                            }
+                        }
+                        return completedFuture(TransmissionResult.success());
+                    })
+                    .listener(new BatcherListener<>() {
+                        @Override
+                        public void onDropped(List<String> elements, String reason) {
+                            elements.forEach(element -> dropped.countDown());
+                        }
+                    })
+                    .build();
+
+            try {
+                // when
+                batcher.add(IntStream.range(0, requests).mapToObj(String::valueOf).toList());
+
+                // then
+                assertThat(dropped.await(30, SECONDS)).as("Every request should have timed out").isTrue();
+            } finally {
+                // Or no virtual thread would run any longer in the tests after this one
+                release.countDown();
+                batcher.close();
+            }
+        }
+
+        @Test
+        @DisplayName("Runs its timeouts on a daemon platform thread, which the first transmission starts and the close ends")
+        void testTimeoutThreadLastsAsLongAsTheEngine() throws Exception {
+            // given
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .transmissionThreadPrefix("lasting-")
+                    .transmissionTimeout(Duration.ofHours(1))
+                    .transport(elements -> completedFuture(TransmissionResult.success()))
+                    .build();
+            assertThat(platformThreadsNamed("lasting-timeout")).isEmpty();
+
+            // when
+            batcher.add(List.of("a"));
+            batcher.add(List.of("b"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            List<Thread> threads = platformThreadsNamed("lasting-timeout");
+            assertThat(threads).singleElement().satisfies(thread -> assertThat(thread.isDaemon()).isTrue());
+
+            // when
+            batcher.close();
+
+            // then
+            assertThat(threads.getFirst().join(Duration.ofSeconds(10))).as("The thread should have ended").isTrue();
+        }
+
+        @Test
+        @DisplayName("Still cancels the future of a transmission a close gave up on once its timeout elapses")
+        void testTimeoutCancelsTheFutureAfterAClose() throws Exception {
+            // given
+            var called = new CountDownLatch(1);
+            var answer = new CompletableFuture<TransmissionResult<String>>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .transmissionTimeout(Duration.ofMillis(200))
+                    .transport(elements -> {
+                        called.countDown();
+                        return answer;
+                    })
+                    .build();
+            batcher.add(List.of("a"));
+            assertThat(called.await(10, SECONDS)).as("The transport should have been called").isTrue();
+
+            // when
+            batcher.close(Duration.ofMillis(10));
+
+            // then
+            assertThat(answer).failsWithin(Duration.ofSeconds(10)).withThrowableOfType(CancellationException.class);
+        }
+
+        @Test
+        @DisplayName("Leaves no platform thread behind for a transmission a close gave up on, once its transport returned")
+        void testCloseLeavesNoTimeoutThread() throws Exception {
+            // given: a client never answering, and a timeout nobody should have to wait for
+            var called = new CountDownLatch(1);
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .transmissionThreadPrefix("abandoned-")
+                    .transmissionTimeout(Duration.ofHours(1))
+                    .transport(elements -> {
+                        called.countDown();
+                        return new CompletableFuture<>();
+                    })
+                    .build();
+            batcher.add(List.of("a"));
+            assertThat(called.await(10, SECONDS)).as("The transport should have been called").isTrue();
+            List<Thread> threads = platformThreadsNamed("abandoned-timeout");
+            assertThat(threads).hasSize(1);
+
+            // when
+            batcher.close(Duration.ofMillis(10));
+
+            // then
+            assertThat(threads.getFirst().join(Duration.ofSeconds(10))).as("The thread should have ended").isTrue();
+        }
+
+        private static List<Thread> platformThreadsNamed(String name) {
+            return Thread.getAllStackTraces().keySet().stream().filter(thread -> name.equals(thread.getName())).toList();
         }
 
         @Test

@@ -1,14 +1,9 @@
 package com.chavaillaz.appender.internal;
 
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
-
 import java.time.Duration;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
@@ -41,19 +36,18 @@ final class Transmission<T> {
      *
      * @param transport     The transport function, handed the elements of the chunk as an unmodifiable list
      * @param handling      Runs the handling of an outcome away from the thread completing it
-     * @param timeouts      Times the transmissions out, on a single virtual thread of its own, or {@code null}
-     *                      without a timeout. Rather than
-     *                      {@link CompletableFuture#orTimeout(long, java.util.concurrent.TimeUnit)}, whose thread is
-     *                      shared by the whole JVM and outlives every delivery: created by the first transmission to
-     *                      need it, it would keep what that thread carries, its context class loader included,
-     *                      reachable for good
+     * @param timeouts      Times the transmissions out, on a thread of its own, or {@code null} without a timeout.
+     *                      {@link CompletableFuture#orTimeout(long, java.util.concurrent.TimeUnit)} would do so on a
+     *                      thread shared by the whole JVM, which outlives every delivery: created by the first
+     *                      transmission to need it, it would keep what that thread carries, its context class loader
+     *                      included, reachable for good
      * @param timeoutMillis How long a transmission waits for its answer before it counts as failed, in
      *                      milliseconds, or {@code 0} to wait indefinitely
      * @param elementNoun   The singular noun describing one element, used only to phrase log messages
      * @param <T>           The type of element transmitted
      */
     record Context<T>(Function<List<T>, CompletableFuture<TransmissionResult<T>>> transport, Executor handling,
-                      @Nullable ScheduledThreadPoolExecutor timeouts, long timeoutMillis, String elementNoun) {
+                      @Nullable TransmissionTimeouts timeouts, long timeoutMillis, String elementNoun) {
 
     }
 
@@ -116,26 +110,6 @@ final class Transmission<T> {
     }
 
     /**
-     * Creates the scheduler timing the transmissions out, whose single thread is a virtual one, started with
-     * the first transmission and taking nothing of the thread starting it.
-     *
-     * @param threadPrefix       The name prefix of the threads running transmissions, which its thread is named
-     *                           after
-     * @param contextClassLoader The context class loader of its thread, which cancels the futures of the
-     *                           transport, or {@code null} for the system class loader
-     * @return The scheduler
-     */
-    static ScheduledThreadPoolExecutor newTimeoutScheduler(String threadPrefix, @Nullable ClassLoader contextClassLoader) {
-        ScheduledThreadPoolExecutor scheduler = new ScheduledThreadPoolExecutor(1, ThreadFactories.withContextClassLoader(
-                Thread.ofVirtual().name(threadPrefix + "timeout").inheritInheritableThreadLocals(false).factory(),
-                contextClassLoader));
-        // A transmission answered in time leaves nothing behind, where its timeout would otherwise keep its
-        // elements reachable until it elapses
-        scheduler.setRemoveOnCancelPolicy(true);
-        return scheduler;
-    }
-
-    /**
      * Calls the transport function and hands the outcome of the attempt over, its answer or its timeout,
      * whichever comes first: on this thread if the transport answered before returning, or on a thread of the
      * engine otherwise, never on the thread of the client completing the future, nor on the one timing it out.
@@ -155,7 +129,7 @@ final class Transmission<T> {
                 executeOffTheCompletingThread(handling);
             }
         });
-        scheduleTimeout(outcome);
+        TransmissionTimeouts.Timeout timeout = startTimeout(outcome);
         try {
             // Unmodifiable (see Chunk), what the transport is handed being what gets retried or reported
             CompletableFuture<TransmissionResult<T>> returned = context.transport().apply(chunk.elements());
@@ -163,6 +137,9 @@ final class Transmission<T> {
             if (returned == null) {
                 outcome.complete(null);
                 return;
+            }
+            if (timeout != null) {
+                timeout.transportReturned();
             }
             returned.whenComplete((result, throwable) -> {
                 if (throwable != null) {
@@ -208,26 +185,26 @@ final class Transmission<T> {
     }
 
     /**
-     * Schedules the timeout of this transmission, which its outcome cancels when the answer comes first. Without
-     * a scheduler (see {@link Context#timeouts()}), the transmission waits for its answer for as long as it takes.
+     * Starts the timeout of this transmission, which its outcome cancels when the answer comes first. With none (see
+     * {@link Context#timeouts()}), the transmission waits for its answer for as long as it takes.
      *
      * @param outcome The outcome of the attempt, which the timeout completes as a failure
+     * @return The timeout started, or {@code null} without one
      */
-    private void scheduleTimeout(CompletableFuture<TransmissionResult<T>> outcome) {
-        ScheduledThreadPoolExecutor scheduler = context.timeouts();
-        if (scheduler == null) {
-            return;
+    private TransmissionTimeouts.@Nullable Timeout startTimeout(CompletableFuture<TransmissionResult<T>> outcome) {
+        TransmissionTimeouts timeouts = context.timeouts();
+        if (timeouts == null) {
+            return null;
         }
         try {
-            ScheduledFuture<?> timeout = scheduler.schedule(() -> timeOut(outcome), context.timeoutMillis(), MILLISECONDS);
-            outcome.whenComplete((result, throwable) -> timeout.cancel(false));
+            TransmissionTimeouts.Timeout timeout = timeouts.start(() -> timeOut(outcome));
+            outcome.whenComplete((result, throwable) -> timeout.cancel());
+            return timeout;
         } catch (Throwable e) {
-            // Throwable: an Error starting the thread of the scheduler. Transmitted without a timeout rather
-            // than not at all, as when a close, which reports the transmission itself, shut the scheduler down
-            if (!(e instanceof RejectedExecutionException)) {
-                log.warn("Unable to schedule the timeout of a transmission of {} {}(s), waiting for its answer without one",
-                        chunk.size(), context.elementNoun(), e);
-            }
+            // Throwable: an Error starting its thread. Transmitted without a timeout rather than not at all
+            log.warn("Unable to start the timeout of a transmission of {} {}(s), waiting for its answer without one",
+                    chunk.size(), context.elementNoun(), e);
+            return null;
         }
     }
 
