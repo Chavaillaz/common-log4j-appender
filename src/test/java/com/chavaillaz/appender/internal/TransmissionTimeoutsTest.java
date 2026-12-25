@@ -124,7 +124,8 @@ class TransmissionTimeoutsTest {
         // then: that one waits instead, until the transmission is answered
         assertThat(threads.getFirst().join(Duration.ofSeconds(10))).as("The thread should have ended").isTrue();
         assertThat(virtualThreads).hasSize(1);
-        assertThat(virtualThreads.getFirst().isAlive()).isTrue();
+        // Either state, the first updates of Java 21 telling WAITING of a virtual thread parked for a time as well
+        awaitState(virtualThreads.getFirst(), Thread.State.TIMED_WAITING, Thread.State.WAITING);
 
         // when
         abandoned.cancel();
@@ -194,6 +195,49 @@ class TransmissionTimeoutsTest {
     }
 
     @Test
+    @DisplayName("Wakes its thread up for a transmission starting while none is in flight")
+    void testIdleThreadIsWokenUp() throws Exception {
+        // given: a thread left with no timeout to wait for
+        timeouts.start(() -> {
+            // Never elapses
+        }).cancel();
+        awaitState(threads.getFirst(), Thread.State.WAITING);
+        var elapsed = new CountDownLatch(1);
+
+        // when
+        timeouts.start(elapsed::countDown);
+
+        // then
+        assertThat(elapsed.await(10, SECONDS)).as("The timeout should have elapsed").isTrue();
+        assertThat(threads).hasSize(1);
+    }
+
+    @ParameterizedTest(name = "Answered: {0}")
+    @ValueSource(booleans = {true, false})
+    @DisplayName("Ends its thread, once closed, as soon as the last transport being called returns, or its transmission is answered")
+    void testThreadEndsOnceTheLastTransportReturns(boolean answered) throws Exception {
+        // given: a thread waiting for the timeout of a transmission that only got to run once closed
+        var timeouts = new TransmissionTimeouts(3_600_000, threadFactory, virtualThreadFactory);
+        timeouts.close();
+        TransmissionTimeouts.Timeout abandoned = timeouts.start(() -> {
+            // Never elapses
+        });
+        awaitState(threads.getFirst(), Thread.State.TIMED_WAITING);
+
+        // when
+        if (answered) {
+            abandoned.cancel();
+        } else {
+            abandoned.transportReturned();
+        }
+
+        // then: a transport that returned leaves its timeout to a virtual thread
+        assertThat(threads.getFirst().join(Duration.ofSeconds(10))).as("The thread should have ended").isTrue();
+        assertThat(virtualThreads).hasSize(answered ? 0 : 1);
+        abandoned.cancel();
+    }
+
+    @Test
     @DisplayName("Goes on after a timeout that fails, or leaves its thread interrupted")
     void testSurvivesWhatATimeoutDoes() throws Exception {
         // given
@@ -235,6 +279,14 @@ class TransmissionTimeoutsTest {
         assertThat(last.await(10, SECONDS)).as("The timeout should have elapsed").isTrue();
         assertThat(elapsed).isEmpty();
         timeouts.close();
+    }
+
+    private static void awaitState(Thread thread, Thread.State... states) throws InterruptedException {
+        long deadlineNanos = System.nanoTime() + SECONDS.toNanos(10);
+        while (!List.of(states).contains(thread.getState())) {
+            assertThat(System.nanoTime()).as("The thread should be " + List.of(states)).isLessThan(deadlineNanos);
+            Thread.sleep(1);
+        }
     }
 
 }
