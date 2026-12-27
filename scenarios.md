@@ -569,6 +569,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Saves half of a surrogate pair as its JSON escape rather than losing it
 - Serializes nested maps, lists, numbers, booleans and null correctly
 - Writes an array as a JSON array rather than as its identity hash
+- Writes an iterable that is no collection through its text
 - Keeps a number JSON cannot express as a string instead of writing an unreadable line
 - Keeps a custom Number rendering as something other than a JSON number as a string
 - Writes the numbers JSON does accept as bare numbers
@@ -602,6 +603,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Counts a string by its UTF-8 byte length, not its character count
 - Follows nested maps and lists rather than counting them as one opaque value
 - Counts an array by its elements rather than as one opaque value
+- Counts an iterable that is no collection as its text
 - Terminates on a document that contains itself instead of recursing forever
 - Measures a part of a document again only where it is nested less when they all refer to each other
 - Measures a value in full although it was first found where part of it is nested too deep

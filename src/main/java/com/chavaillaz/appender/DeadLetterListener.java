@@ -32,13 +32,13 @@ import org.jspecify.annotations.Nullable;
  * Each line wraps the document, unmodified, with the reason it was dropped and when:
  * {@code {"reason":"...","droppedAt":"...","document":{...}}}. Its event has the level {@code ERROR}, the name of
  * this class as logger, and the time of the drop. The JSON is written without any dependency: {@code null},
- * {@link Boolean}, {@link Number}, {@link Map}, {@link Iterable} and array values as their JSON counterpart, the
- * latter three recursively and keys in their own iteration order, and anything else, {@link String} included, as
- * a JSON string of its {@link String#valueOf(Object)} rendering. A number JSON cannot express ({@link Double#NaN},
- * an infinity, a custom {@link Number} rendering otherwise) is written as a string, and nesting is followed to a
- * bounded depth, and not into a value containing itself, so that no value can leave a line a parser cannot
- * read. A value that cannot be rendered, one whose {@code toString()} throws for instance, is replaced by a string
- * naming the failure, the rest of its document being saved.
+ * {@link Boolean}, {@link Number}, {@link Map}, {@link java.util.Collection} and array values as their JSON
+ * counterpart, the latter three recursively and keys in their own iteration order, and anything else, {@link String}
+ * included, as a JSON string of its {@link String#valueOf(Object)} rendering. A number JSON cannot express
+ * ({@link Double#NaN}, an infinity, a custom {@link Number} rendering otherwise) is written as a string, and nesting is
+ * followed to a bounded depth, and not into a value containing itself, so that no value can leave a line a
+ * parser cannot read. A value that cannot be rendered, one whose {@code toString()} throws for instance, is replaced
+ * by a string naming the failure, the rest of its document being saved.
  * <p>
  * The documents the appender does not take, being stopped or failing, go to
  * {@link #onAppendFailure(List, String, Throwable)}, which logs them by default, rather than a failure being

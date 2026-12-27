@@ -3,6 +3,7 @@ package com.chavaillaz.appender;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -140,6 +141,19 @@ class DocumentSizeEstimatorTest {
         assertThat(primitives)
                 .as("The elements of a primitive array should be counted, got " + primitives)
                 .isGreaterThan(10_000);
+    }
+
+    @Test
+    @DisplayName("Counts an iterable that is no collection as its text")
+    void testIterableThatIsNoCollectionIsCountedAsText() {
+        // given: a path iterates over the names it is made of, a single name over itself
+        long text = DocumentSizeEstimator.estimate(Map.of("file", "orders.csv"));
+
+        // when
+        long path = DocumentSizeEstimator.estimate(Map.of("file", Path.of("orders.csv")));
+
+        // then
+        assertThat(path).isEqualTo(text);
     }
 
     @Test

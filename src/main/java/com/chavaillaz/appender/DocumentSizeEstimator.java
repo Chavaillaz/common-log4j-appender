@@ -1,5 +1,6 @@
 package com.chavaillaz.appender;
 
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.function.LongSupplier;
@@ -16,7 +17,7 @@ import org.jspecify.annotations.Nullable;
  * transport knowing its own encoding overrides
  * {@link com.chavaillaz.appender.log4j.AbstractBatchLogDelivery#estimateDocumentSize(Map)} instead.
  * <p>
- * {@code null}, {@link Boolean}, {@link Number}, {@link Map}, {@link Iterable} and array values count as their
+ * {@code null}, {@link Boolean}, {@link Number}, {@link Map}, {@link Collection} and array values count as their
  * JSON counterpart, the latter three recursively, and anything else as a JSON string of its
  * {@link String#valueOf(Object)} rendering, as {@link DeadLetterListener} writes them. Escaping is not
  * counted, and nesting is followed to a bounded depth, past which a value counts as zero. A value the document
@@ -99,7 +100,7 @@ public final class DocumentSizeEstimator {
             case Number number -> String.valueOf(number).length();
             case CharSequence text -> utf8Length(text) + STRING_OVERHEAD;
             case Map<?, ?> map -> estimateNested(map, depth, () -> estimateObject(map, depth));
-            case Iterable<?> iterable -> estimateNested(iterable, depth, () -> estimateArray(iterable, depth));
+            case Collection<?> collection -> estimateNested(collection, depth, () -> estimateArray(collection, depth));
             case Object array when array.getClass().isArray() ->
                     estimateNested(array, depth, () -> estimateArray(JsonWriter.elementsOf(array), depth));
             default -> utf8Length(String.valueOf(value)) + STRING_OVERHEAD;
@@ -149,13 +150,13 @@ public final class DocumentSizeEstimator {
     /**
      * Estimates the encoded size of a JSON array.
      *
-     * @param iterable The elements of the array
+     * @param elements The elements of the array
      * @param depth    The nesting depth this array sits at
      * @return The estimated size in bytes
      */
-    private long estimateArray(Iterable<?> iterable, int depth) {
+    private long estimateArray(Collection<?> elements, int depth) {
         long size = CONTAINER_OVERHEAD;
-        for (Object element : iterable) {
+        for (Object element : elements) {
             size += estimateValue(element, depth + 1) + ELEMENT_OVERHEAD;
         }
         return size;
