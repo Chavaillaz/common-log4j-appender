@@ -4695,6 +4695,36 @@ class BatcherTest {
         }
 
         @Test
+        @DisplayName("Counts as pending the elements of the requests waiting for a transmission to end")
+        void testMetricsCountWhatWaitsForATransmissionToEnd() throws Exception {
+            // given: elements sent one by one, the first request left unanswered until the test answers it
+            var unanswered = new CompletableFuture<TransmissionResult<String>>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(1)
+                    .maxRequestElements(1)
+                    .maxConcurrentTransmissions(1)
+                    .elementSize(element -> 10)
+                    .transport(elements -> unanswered)
+                    .build();
+
+            // when
+            Thread adding = Thread.ofPlatform().daemon().start(() -> batcher.add(List.of("a", "b", "c")));
+            awaitInFlight(batcher, 1);
+            awaitWaiting(List.of(adding));
+
+            // then
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(2, 20, 1, 0, 0, 0));
+
+            // when
+            unanswered.complete(TransmissionResult.success());
+            adding.join();
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(0, 0, 0, 3, 0, 0));
+        }
+
+        @Test
         @DisplayName("Logs the cause of every failure the transport returns, before any element is given up on")
         void testReturnedFailureIsLoggedWithItsCause() throws Exception {
             // given: a transport reporting its failure rather than throwing it, the way the README tells one to,

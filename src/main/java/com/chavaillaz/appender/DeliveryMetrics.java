@@ -75,8 +75,8 @@ public final class DeliveryMetrics {
     }
 
     /**
-     * Documents waiting to be transmitted or retried: the pending batch, and the rejected documents set aside until
-     * their retry.
+     * Documents waiting to be transmitted or retried: the pending batch, the requests waiting for one in flight to
+     * end, and the rejected documents set aside until their retry.
      *
      * @return The number of pending documents
      */

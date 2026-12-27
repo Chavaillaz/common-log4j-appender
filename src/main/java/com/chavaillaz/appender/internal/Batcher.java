@@ -664,7 +664,8 @@ public class Batcher<T> {
     /**
      * A snapshot of this engine, for a metrics library to poll.
      *
-     * @param pendingElements       Elements waiting to be transmitted or retried, those set aside included
+     * @param pendingElements       Elements waiting to be transmitted or retried, those set aside, and those a thread
+     *                              waits for a permit to send, included
      * @param pendingBytes          Estimated size of these elements, {@code 0} without an {@code elementSize}
      * @param transmissionsInFlight Transmissions dispatched and not completed yet
      * @param transmittedElements   Elements the transport accepted since this engine was built
@@ -688,6 +689,13 @@ public class Batcher<T> {
         try {
             pendingElements = pending.size() + setAside.size();
             pendingSize = pending.bytes() + setAside.bytes();
+            for (Chunk<T> chunk : outstanding) {
+                if (!chunk.isDispatched()) {
+                    pendingElements += chunk.size();
+                    // Under the lock as every other measurement, which is code of the application
+                    pendingSize += chunk.elements().stream().mapToLong(this::sizeOf).sum();
+                }
+            }
         } finally {
             lock.unlock();
         }
