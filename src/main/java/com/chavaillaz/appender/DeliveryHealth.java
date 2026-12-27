@@ -13,7 +13,8 @@ import org.jspecify.annotations.Nullable;
  * <p>
  * A failed attempt is retried: documents are only lost once reported through
  * {@link LogDeliveryListener#onDocumentsDropped(java.util.List, String)}. An outage shows as a status other than
- * {@link Status#UP} along with a time since the last success growing past what the application tolerates.
+ * {@link Status#UP} and a time since the last success both lasting longer than the application tolerates: what polls
+ * the health remembers since when the status is no longer {@link Status#UP}, as the alert of the README does.
  * <p>
  * It is not meant for the readiness or liveness probe of the application: an outage of the downstream system
  * would take every instance out of service at once, and an instance out of service logs nothing that could
@@ -55,7 +56,8 @@ public final class DeliveryHealth {
 
     /**
      * The time elapsed since documents were last accepted, or since the pipeline was created while none were
-     * yet: it grows while there is nothing to send too, which is why it is read along with the status.
+     * yet: it grows while there is nothing to send too, so that it reads the same for a single failed attempt after
+     * a quiet period as for an outage that long, which only a status lasting as long tells apart.
      *
      * @return The time since the last success
      */

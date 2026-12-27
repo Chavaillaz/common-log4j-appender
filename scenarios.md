@@ -798,8 +798,9 @@ What an application or an implementer has to know, which the README or the Javad
 - **A document heavier than `MaxRequestBytes` is still sent,** alone.
 - **The delivery options are read once,** when the appender and its delivery are created: a change takes effect
   with the next appender, which a reconfiguration of Log4j2 creates.
-- **The time since the last success grows while there is nothing to send,** which is why it is read along with
-  the status.
+- **The time since the last success grows while there is nothing to send,** so that a single failed request after a
+  quiet period reads like an outage that long. The alert of the README also requires the status to last, which what
+  polls the health remembers.
 - **The host defaults to what `${hostName}` gives in the configuration of Log4j2,** the name of the machine as
   `InetAddress.getHostName()` finds it unless the configuration defines it, which may be its short name rather than
   its canonical one.
