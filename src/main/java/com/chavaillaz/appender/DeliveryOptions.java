@@ -228,7 +228,8 @@ public final class DeliveryOptions {
 
     /**
      * Maximum estimated size of the pending documents, which it bounds as {@link #maxPendingDocuments()} does by
-     * count, a document heavier than that on its own being discarded before any other. Sizes are estimated by
+     * count, a document heavier than that on its own being discarded before any other. The requests in flight and the
+     * events still queued come on top of it. Sizes are estimated by
      * {@link com.chavaillaz.appender.log4j.AbstractBatchLogDelivery#estimateDocumentSize(Map)}. Defaults to
      * {@link Long#MAX_VALUE}, unbounded; at least {@code 1}.
      *
