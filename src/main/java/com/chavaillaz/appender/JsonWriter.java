@@ -3,6 +3,7 @@ package com.chavaillaz.appender;
 import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
@@ -32,7 +33,7 @@ final class JsonWriter {
 
     /**
      * Maximum nesting depth written before a value is replaced by {@link #TRUNCATED_MARKER}, so that a
-     * structure containing itself does not recurse until the stack runs out. The depth
+     * structure nested too deep does not recurse until the stack runs out. The depth
      * {@link DocumentSizeEstimator} stops measuring at, though the wrapped document starts one level deeper.
      */
     private static final int MAX_DEPTH = 16;
@@ -42,8 +43,24 @@ final class JsonWriter {
      */
     private static final String TRUNCATED_MARKER = "<truncated: maximum nesting depth of " + MAX_DEPTH + " reached>";
 
+    /**
+     * Written in place of a value {@link #writeNested(StringBuilder, Object, int, Runnable)} does not write again.
+     */
+    private static final String REPEATED_MARKER = "<truncated: repeats an earlier part of the document>";
+
+    /**
+     * The nesting depth of the values holding others that are being written, or that were written with one of the
+     * markers above in them.
+     */
+    private final Map<Object, Integer> writtenDepths = new IdentityHashMap<>();
+
+    /**
+     * How many markers were written so far.
+     */
+    private int markers;
+
     private JsonWriter() {
-        // Static methods only
+        // One per document, for toJson() alone
     }
 
     /**
@@ -54,7 +71,7 @@ final class JsonWriter {
      */
     static String toJson(Object value) {
         StringBuilder builder = new StringBuilder();
-        writeJson(builder, value, 0);
+        new JsonWriter().writeJson(builder, value, 0);
         return builder.toString();
     }
 
@@ -87,9 +104,10 @@ final class JsonWriter {
      * @param value   The value to write
      * @param depth   The nesting depth this value sits at
      */
-    private static void writeJson(StringBuilder builder, @Nullable Object value, int depth) {
+    private void writeJson(StringBuilder builder, @Nullable Object value, int depth) {
         if (depth > MAX_DEPTH) {
-            // Cut rather than followed, a document containing itself recursing until the stack runs out
+            // Cut rather than followed, a document nested too deep recursing until the stack runs out
+            markers++;
             writeJsonString(builder, TRUNCATED_MARKER);
             return;
         }
@@ -99,10 +117,11 @@ final class JsonWriter {
                 case null -> builder.append("null");
                 case Boolean bool -> builder.append(bool);
                 case Number number -> writeJsonNumber(builder, number);
-                case Map<?, ?> map -> writeJsonObject(builder, map, depth);
-                case Iterable<?> iterable -> writeJsonArray(builder, iterable, depth);
+                case Map<?, ?> map -> writeNested(builder, map, depth, () -> writeJsonObject(builder, map, depth));
+                case Iterable<?> iterable ->
+                        writeNested(builder, iterable, depth, () -> writeJsonArray(builder, iterable, depth));
                 case Object array when array.getClass().isArray() ->
-                        writeJsonArray(builder, elementsOf(array), depth);
+                        writeNested(builder, array, depth, () -> writeJsonArray(builder, elementsOf(array), depth));
                 default -> writeJsonString(builder, String.valueOf(value));
             }
         } catch (Throwable e) {
@@ -112,6 +131,37 @@ final class JsonWriter {
             String failure = e.getClass().getName();
             log.warn("Unable to render a value of a dropped document as JSON ({}), saving a placeholder in its place", failure);
             writeJsonString(builder, "<unrenderable: " + failure + ">");
+        }
+    }
+
+    /**
+     * Writes a value holding others, unless it is being written already, or was with a marker in it, where it is nested
+     * no deeper: following every reference between values holding each other, down to {@link #MAX_DEPTH}, would write a
+     * text growing with a power of their number. Any other is written in full wherever the document holds it. What was
+     * written of a collection that then failed counts too, although its text is gone: writing it again would bring that
+     * growth back.
+     *
+     * @param builder The builder to append to
+     * @param value   The value to write, told apart from others by identity
+     * @param depth   The nesting depth this value sits at
+     * @param writing Writes it
+     */
+    private void writeNested(StringBuilder builder, Object value, int depth, Runnable writing) {
+        Integer writtenDepth = writtenDepths.get(value);
+        if (writtenDepth != null && writtenDepth <= depth) {
+            markers++;
+            writeJsonString(builder, REPEATED_MARKER);
+            return;
+        }
+        // Again if it was nested deeper, where more of it may have been cut
+        writtenDepths.put(value, depth);
+        int markersBefore = markers;
+        try {
+            writing.run();
+        } finally {
+            if (markers == markersBefore) {
+                writtenDepths.remove(value);
+            }
         }
     }
 
@@ -132,7 +182,7 @@ final class JsonWriter {
         }
     }
 
-    private static void writeJsonObject(StringBuilder builder, Map<?, ?> map, int depth) {
+    private void writeJsonObject(StringBuilder builder, Map<?, ?> map, int depth) {
         builder.append('{');
         boolean first = true;
         for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -147,7 +197,7 @@ final class JsonWriter {
         builder.append('}');
     }
 
-    private static void writeJsonArray(StringBuilder builder, Iterable<?> iterable, int depth) {
+    private void writeJsonArray(StringBuilder builder, Iterable<?> iterable, int depth) {
         builder.append('[');
         boolean first = true;
         for (Object element : iterable) {
