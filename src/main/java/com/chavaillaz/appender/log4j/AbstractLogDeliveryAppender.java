@@ -782,11 +782,12 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     }
 
     /**
-     * Stops the dead-letter appender, if any, which no part of the configuration stops but this appender.
+     * Stops the dead-letter appender, if any, which no part of the configuration stops but this appender: even if it
+     * was never started, for lack of a delivery, a file appender having opened its file as it was built.
      */
     private void stopDeadLetterAppender() {
         Appender deadLetters = deadLetterAppender;
-        if (deadLetters == null || !deadLetters.isStarted()) {
+        if (deadLetters == null || deadLetters.isStopped()) {
             return;
         }
         try {

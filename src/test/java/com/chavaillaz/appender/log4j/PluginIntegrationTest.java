@@ -555,6 +555,30 @@ class PluginIntegrationTest {
         }
 
         @Test
+        @DisplayName("Stops its dead-letter appender even if its delivery could not be created")
+        void testDeadLettersAreStoppedWithoutADelivery() {
+            // given: a dead-letter appender holding its file since it was built, whether started or not
+            var deadLetters = new RecordingAppender("DeadLetters", null);
+            var builder = new OptionsBuilder(DeliveryOptions.defaults())
+                    .setName("Failing")
+                    .setDeadLetterAppender(deadLetters);
+            var appender = new AbstractLogDeliveryAppender<>(builder, new TestLogConfiguration("test-application",
+                    "test-host", "test-environment", DeliveryOptions.defaults())) {
+                @Override
+                protected LogDelivery createLogDeliveryHandler() {
+                    throw new IllegalStateException("No delivery");
+                }
+            };
+
+            // when
+            appender.start();
+            appender.stop(1, SECONDS);
+
+            // then
+            assertThat(deadLetters.isStopped()).isTrue();
+        }
+
+        @Test
         @DisplayName("Declares every field Log4j2 sets by reflection, which a GraalVM native image would leave out")
         void testFieldsAreDeclaredForANativeImage() throws IOException {
             // given: the fields a configuration ends up in
