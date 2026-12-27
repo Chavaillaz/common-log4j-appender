@@ -9,8 +9,9 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
 fi
 
 # The release is made of what GitHub has and its workflows check: neither of a branch still being written, nor of a
-# master missing what was merged there
-git fetch --quiet --tags origin
+# master missing what was merged there. Not fetched quietly, as git would then stop at a tag that differs from the one
+# on GitHub without naming it
+git fetch --tags origin
 branch=$(git symbolic-ref --quiet --short HEAD) || branch="a detached commit"
 case "${branch}" in
     master | [0-9]*.x) ;;
@@ -32,6 +33,26 @@ case "${newVersion}" in
         exit 1
         ;;
 esac
+if git show-ref --quiet --verify "refs/tags/${newVersion}"; then
+    echo "${newVersion} is tagged already, here or on GitHub" >&2
+    exit 1
+fi
+
+# Whatever stops the script before the tag is pushed leaves the branch, its files and the tags as they were
+start=$(git rev-parse HEAD)
+undo() {
+    trap "" HUP INT QUIT TERM
+    # git does not let a second Ctrl+C be ignored, nor the window being closed: it runs where neither reaches it, in a
+    # process group of its own
+    git() { perl -e 'setpgrp; exec @ARGV' git "$@"; }
+    git tag --delete "${newVersion}" > /dev/null 2>&1 || true
+    git reset --quiet "${start}"
+    git checkout --quiet pom.xml README.md
+    echo "The release of ${newVersion} is undone here, ${branch} is as it was" >&2
+}
+trap undo EXIT
+# Not every shell runs the above when it is interrupted, unless it is told to exit
+trap "exit 1" HUP INT QUIT TERM
 
 export GPG_TTY=$(tty)
 mvn versions:set -DnewVersion="${newVersion}" -DgenerateBackupPoms=false
@@ -39,7 +60,6 @@ mvn versions:set -DnewVersion="${newVersion}" -DgenerateBackupPoms=false
 perl -0pi -e 's{(<artifactId>common-log4j-appender</artifactId>\s*<version>)[^<]*(</version>)}{${1}'"${newVersion}"'${2}}' README.md
 if ! grep -qF "<version>${newVersion}</version>" README.md; then
     echo "README.md shows no dependency on common-log4j-appender to give the version" >&2
-    git checkout pom.xml README.md
     exit 1
 fi
 # mvn clean deploy -Prelease -> Done by Github actions
@@ -47,7 +67,6 @@ fi
 git add pom.xml README.md
 git commit -m "Release ${newVersion}"
 git tag "${newVersion}"
-git push origin "${newVersion}"
 git reset HEAD~1
 git checkout pom.xml
 # The README of master names the version released, unless it did already
@@ -67,3 +86,7 @@ if [ -n "${nextVersion}" ]; then
     mvn versions:set -DnewVersion="${nextVersion}" -DgenerateBackupPoms=false
     git commit -m "Raise the snapshot past release ${newVersion}" pom.xml
 fi
+# Last, so that nothing is left to fail once GitHub has the tag. After a push cut short, the next run tells whether it
+# has: the version is then refused, as tagged already
+git push origin "${newVersion}"
+trap - EXIT
