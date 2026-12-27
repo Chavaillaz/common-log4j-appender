@@ -791,7 +791,9 @@ What an application or an implementer has to know, which the README or the Javad
 - **A stop whose budget is spent, or that is interrupted, reports the queued events instead of sending them.** A
   thread already interrupted when it stops Log4j2 gives up waiting at once, as the `AsyncAppender` of Log4j2
   does.
-- **A `null` `CloseTimeout` waits indefinitely,** safe only with a transport whose future always completes.
+- **A `CloseTimeout` of `0` does not wait,** where a `TransmissionTimeout` of `0` waits indefinitely: nearly
+  everything pending is reported as dropped, 1,700 of 2,000 events with a system answering in 20 ms. A `null` one
+  waits indefinitely, safe only with a transport whose future always completes.
 - **The caller location is left out** unless the appender overrides `requiresLocation()`.
 - **Messages are formatted on the logging thread,** unless Log4j2 is told to format them in the background, or the
   message is `@AsynchronouslyFormattable`.

@@ -320,7 +320,8 @@ public final class DeliveryOptions {
      * first, and its delivery closed within what they left. Defaults to five seconds, so that the platform running
      * the application, which kills a process taking longer to stop (after 10 seconds for Docker, 30 for
      * Kubernetes), lets it report what is still pending, the budgets of several appenders adding up as Log4j2 stops
-     * them one after the other; {@code null} waits indefinitely, and it cannot be negative.
+     * them one after the other; {@code null} waits indefinitely, zero not at all, nearly everything pending being
+     * reported as dropped, and it cannot be negative.
      *
      * @return The close timeout, or {@code null} to wait indefinitely
      */
@@ -576,8 +577,8 @@ public final class DeliveryOptions {
         }
 
         /**
-         * Sets the maximum time to wait for in-flight transmissions while closing, or {@code null} to wait
-         * indefinitely.
+         * Sets the maximum time to wait for in-flight transmissions while closing, zero to wait for none, or
+         * {@code null} to wait indefinitely.
          *
          * @param closeTimeout The close timeout
          * @return This builder
