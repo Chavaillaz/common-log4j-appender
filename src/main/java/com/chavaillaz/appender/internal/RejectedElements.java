@@ -159,6 +159,21 @@ final class RejectedElements<T> {
     }
 
     /**
+     * Discards the elements heavier than the given size on their own (see
+     * {@link PendingBatch#discardHeavierThan(long)}).
+     *
+     * @param maxBytes The maximum estimated size of an element
+     * @return The elements discarded, as an unmodifiable list, or {@code null} if there were none
+     */
+    @Nullable List<T> discardHeavierThan(long maxBytes) {
+        if (bytes <= maxBytes) {
+            return null;
+        }
+        List<T> heavier = take(rejected -> rejected.bytes() > maxBytes, 0, 0).elements();
+        return heavier.isEmpty() ? null : heavier;
+    }
+
+    /**
      * Discards the elements waiting for the longest in excess of the given count.
      *
      * @param maxCount The maximum number of elements to keep, a negative value counting as zero

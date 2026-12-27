@@ -53,6 +53,12 @@ final class PendingBatch<T> {
     private long bytes;
 
     /**
+     * The most an element measured so far weighs, for {@link #discardHeavierThan(long)} to go through the batch only
+     * once a heavier one was added.
+     */
+    private long heaviest;
+
+    /**
      * Creates an empty batch.
      *
      * @param sizeOf          Measures one element, never throwing nor returning a size outside
@@ -169,6 +175,30 @@ final class PendingBatch<T> {
     }
 
     /**
+     * Discards the elements heavier than the given size on their own, wherever they are: {@link #trimToBytes(long)}
+     * would discard every older one along with them, the others not fitting until they are gone.
+     *
+     * @param maxBytes The maximum estimated size of an element, a non-positive value for no limit
+     * @return The elements discarded, oldest first, as an unmodifiable list, or {@code null} if there were none
+     */
+    @Nullable List<T> discardHeavierThan(long maxBytes) {
+        ToLongFunction<T> measurement = sizeOf;
+        if (measurement == null || maxBytes <= 0 || heaviest <= maxBytes) {
+            return null;
+        }
+        heaviest = maxBytes;
+        List<T> kept = elements.stream().filter(element -> measurement.applyAsLong(element) <= maxBytes).toList();
+        if (kept.size() == elements.size()) {
+            // Taken out for a request meanwhile
+            return null;
+        }
+        // Naming those kept, the part of a partition that comes with its failure streaks
+        Chunk.Partition<T> partition = takeRequest(0, 0).partition(kept);
+        prepend(partition.rejected());
+        return Collections.unmodifiableList(partition.accepted());
+    }
+
+    /**
      * Splits this batch into the requests it makes within the given limits (see {@link #takeRequest(int, long)}), and
      * empties it.
      *
@@ -263,7 +293,9 @@ final class PendingBatch<T> {
         }
         long total = 0;
         for (T element : measured) {
-            total += measurement.applyAsLong(element);
+            long size = measurement.applyAsLong(element);
+            heaviest = Math.max(heaviest, size);
+            total += size;
         }
         return total;
     }
