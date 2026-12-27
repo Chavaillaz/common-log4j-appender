@@ -462,6 +462,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Reports itself backing off, the elements pending again, by the time its listener is told of a failure
 - Reports its own diagnostics on Log4j2's status channel, not through an application logger
 - Takes a snapshot of what it holds right now, and of what it did so far
+- Counts as pending the elements of the requests waiting for a transmission to end
 - Logs the cause of every failure the transport returns, before any element is given up on
 - Logs the cause of the last failure along with the elements it gives up on
 
