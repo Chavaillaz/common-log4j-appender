@@ -65,10 +65,11 @@ import com.chavaillaz.appender.TransmissionResult;
  * the pipeline: the pending batch is capped at {@code maxPendingElements}, and at {@code maxPendingBytes}
  * given an {@code elementSize} measurement. A batch reaching one of them is transmitted as if it reached the
  * threshold, or loses its oldest elements past it while transmissions are held off after a failure. What is set
- * aside counts against them too, and is discarded first. Elements failing {@code maxConsecutiveFailures} times in a
- * row are discarded, the streak counting their own failures alone. Every discard is reported through
- * {@link BatcherListener#onDropped(List, String)}. A batch bigger than {@code maxRequestElements}, or
- * {@code maxRequestBytes}, is split into chunks transmitted and retried independently.
+ * aside counts against them too, and is discarded first, but after an element heavier than {@code maxPendingBytes}
+ * on its own. Elements failing {@code maxConsecutiveFailures} times in a row are discarded, the streak counting their
+ * own failures alone. Every discard is reported through {@link BatcherListener#onDropped(List, String)}. A batch
+ * bigger than {@code maxRequestElements}, or {@code maxRequestBytes}, is split into chunks transmitted and retried
+ * independently.
  * <p>
  * The pending batch, with the failure streaks of its elements and the trims bounding it, is a
  * {@link PendingBatch}, and what is set aside is held by {@link RejectedElements}, both guarded by a lock: this
@@ -430,8 +431,8 @@ public class Batcher<T> {
                 // before it returns, which this thread might not. Past a limit already, it discards all the same, or
                 // a thread interrupted for good would fill the batch without bound
                 if (due == null && !closed.get() && (!interrupted || pastLimit)) {
-                    discarded = trimToCount();
                     oversized = trimToBytes();
+                    discarded = trimToCount();
                 }
             }
         } finally {
@@ -535,8 +536,9 @@ public class Batcher<T> {
     }
 
     /**
-     * Discards the oldest elements until the others fit within {@code maxPendingBytes}, the counterpart by size of
-     * {@link #trimToCount()}.
+     * Discards the elements heavier than {@code maxPendingBytes} on their own, then the oldest ones until the others
+     * fit within it, the counterpart by size of {@link #trimToCount()}. It goes first, the latter otherwise discarding
+     * the oldest elements to make room for those too heavy to stay.
      * <p>
      * Must be called while holding {@link #lock}.
      *
@@ -546,8 +548,11 @@ public class Batcher<T> {
         if (maxPendingBytes <= 0) {
             return null;
         }
-        List<T> discarded = concat(setAside.trimToBytes(maxPendingBytes - pending.bytes()),
+        List<T> heavier = concat(setAside.discardHeavierThan(maxPendingBytes),
+                pending.discardHeavierThan(maxPendingBytes));
+        List<T> oldest = concat(setAside.trimToBytes(maxPendingBytes - pending.bytes()),
                 pending.trimToBytes(maxPendingBytes));
+        List<T> discarded = concat(heavier, oldest);
         return discarded != null ? discard(discarded, "maximum pending bytes exceeded") : null;
     }
 
@@ -1048,12 +1053,12 @@ public class Batcher<T> {
     }
 
     /**
-     * Logs the oldest elements a trim discarded to keep the pending batch within {@code maxPendingBytes}.
+     * Logs the elements a trim discarded to keep the pending batch within {@code maxPendingBytes}.
      *
      * @param oversized The elements discarded
      */
     private void logOversized(Chunk<T> oversized) {
-        log.warn("Discarding {} oldest {}(s) after exceeding the maximum pending size of {} bytes",
+        log.warn("Discarding {} oldest or too heavy {}(s) after exceeding the maximum pending size of {} bytes",
                 oversized.size(), elementNoun, maxPendingBytes);
     }
 
@@ -1079,8 +1084,8 @@ public class Batcher<T> {
             } else {
                 pending.prepend(chunk);
             }
-            discarded = trimToCount();
             oversized = trimToBytes();
+            discarded = trimToCount();
         } finally {
             lock.unlock();
         }
@@ -1420,8 +1425,8 @@ public class Batcher<T> {
                     pending.prepend(retried);
                     applyBackoff(delayMillis);
                 }
-                discarded = trimToCount();
                 oversized = trimToBytes();
+                discarded = trimToCount();
             } else if (!batching && isTransportDown()) {
                 // Or each new element would go to it on its own, where a batch waits for the next flush
                 applyBackoff(delayMillis);

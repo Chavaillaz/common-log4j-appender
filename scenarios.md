@@ -373,6 +373,9 @@ group holding them: a test added, renamed or removed changes this list too.
 - Sends a batch weighing the maximum pending size exactly, as it sends one past it
 - Discards the oldest elements once the pending batch weighs more than allowed while held off
 - Discards the oldest elements a failed request puts back past the maximum pending size
+- Discards an element heavier than the maximum pending size alone while held off, keeping the others
+- Discards an element heavier than the maximum pending size alone out of a request that failed
+- Discards an element heavier than the maximum pending size alone out of those rejected
 - Never measures an element when no measurement was supplied at all
 - Discards the elements it set aside, oldest first, before those of the batch filling up behind them
 - Discards the elements it set aside first past the maximum pending size as well
@@ -471,6 +474,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Takes one request at a time, the elements it leaves keeping their size and their streaks
 - Hands each chunk over as an unmodifiable list of its own
 - Discards the oldest elements until the batch fits within the size given
+- Discards the elements heavier than the size given wherever they are, the others keeping their streaks
 - Never counts a negative size once an element weighs more leaving than it did coming in
 - Tracks no size and never trims by size without a measurement
 - Takes every element out for good when drained

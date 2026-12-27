@@ -2236,6 +2236,83 @@ class BatcherTest {
             assertThat(transmitted).containsExactly(List.of("a", "b"), List.of("b", "c"));
         }
 
+        @ParameterizedTest(name = "with a flush threshold of {0}")
+        @ValueSource(ints = {1, 100})
+        @DisplayName("Discards an element heavier than the maximum pending size alone while held off, keeping the others")
+        void testElementHeavierThanTheLimitIsDiscardedAlone(int flushThreshold) throws Exception {
+            // given: as many elements as may be pending, waiting for the retry of a failed request
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = pendingAtMost100Bytes(dropped)
+                    .flushThreshold(flushThreshold)
+                    .maxPendingElements(3)
+                    .transport(elements -> completedFuture(TransmissionResult.failure(null)))
+                    .build();
+            batcher.add(List.of("a", "b"));
+            batcher.flush();
+            batcher.awaitPendingTransmissions();
+            batcher.add(List.of("c"));
+
+            // when
+            batcher.add(List.of("heavy"));
+            awaitDropped(dropped, 1);
+
+            // then
+            assertThat(dropped).containsExactly("heavy");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 30, 0, 0, 1, 1));
+        }
+
+        @Test
+        @DisplayName("Discards an element heavier than the maximum pending size alone out of a request that failed")
+        void testHeavyElementOfAFailedRequestIsDiscardedAlone() throws Exception {
+            // given: at most three pending elements
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = pendingAtMost100Bytes(dropped)
+                    .maxPendingElements(3)
+                    .transport(elements -> completedFuture(TransmissionResult.failure(null)))
+                    .build();
+
+            // when
+            batcher.add(List.of("a", "b", "heavy", "c"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(dropped).containsExactly("heavy");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(3, 30, 0, 0, 1, 1));
+        }
+
+        @Test
+        @DisplayName("Discards an element heavier than the maximum pending size alone out of those rejected")
+        void testHeavyRejectedElementIsDiscardedAlone() throws Exception {
+            // given: a transport accepting one element only, and at most two pending elements
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = pendingAtMost100Bytes(dropped)
+                    .maxPendingElements(2)
+                    .transport(elements -> completedFuture(
+                            TransmissionResult.partialFailure(elements.subList(1, elements.size()), null)))
+                    .build();
+
+            // when
+            batcher.add(List.of("a", "b", "heavy", "c"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(dropped).containsExactly("heavy");
+            assertThat(batcher.metrics()).isEqualTo(new Batcher.Metrics(2, 20, 0, 1, 1, 1));
+        }
+
+        /**
+         * Settings bounding what is pending to 100 bytes, "heavy" weighing one more and every other element 10, with a
+         * backoff outlasting the test.
+         */
+        private static BatcherBuilder<String> pendingAtMost100Bytes(List<String> dropped) {
+            return Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .elementSize(element -> element.equals("heavy") ? 101 : 10)
+                    .maxPendingBytes(100L)
+                    .backoff(consecutiveFailures -> 60_000)
+                    .listener(recordingDrops(dropped, new ArrayList<>()));
+        }
+
         @Test
         @DisplayName("Never measures an element when no measurement was supplied at all")
         void testNoMeasurementWithoutAnElementSizeFunction() throws Exception {

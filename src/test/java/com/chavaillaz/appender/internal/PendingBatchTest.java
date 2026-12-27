@@ -161,6 +161,26 @@ class PendingBatchTest {
     }
 
     @Test
+    @DisplayName("Discards the elements heavier than the size given wherever they are, the others keeping their streaks")
+    void testDiscardsTheElementsHeavierThanASize() {
+        // Given: elements weighing 3 bytes, 1, 2 and 4, the first two having failed
+        PendingBatch<String> batch = measuredByLength();
+        batch.append(List.of("cc", "dddd"));
+        batch.prepend(new Chunk<>(List.of("aaa", "b"), List.of(new FailureRun(2, 1), new FailureRun(1, 1))));
+
+        // When
+        List<String> discarded = batch.discardHeavierThan(2);
+
+        // Then
+        assertThat(discarded).containsExactly("aaa", "dddd");
+        assertThat(batch.bytes()).isEqualTo(3);
+        assertThat(batch.discardHeavierThan(2)).isNull();
+        List<Chunk<String>> chunks = batch.split(0, 0);
+        assertThat(elementsOf(chunks)).containsExactly(List.of("b", "cc"));
+        assertThat(runsOf(chunks)).containsExactly(List.of(new FailureRun(1, 1), new FailureRun(0, 1)));
+    }
+
+    @Test
     @DisplayName("Never counts a negative size once an element weighs more leaving than it did coming in")
     void testSizeNeverGoesNegative() {
         // Given: an element counted as weightless, then measured, as a byte limit coming into effect makes it
