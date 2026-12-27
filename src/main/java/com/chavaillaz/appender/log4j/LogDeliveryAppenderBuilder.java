@@ -495,7 +495,8 @@ public abstract class LogDeliveryAppenderBuilder<A extends AbstractLogDeliveryAp
     /**
      * Sets {@code CloseTimeout} (see {@link DeliveryOptions#closeTimeout()}).
      *
-     * @param closeTimeout The close timeout, in milliseconds
+     * @param closeTimeout The close timeout, in milliseconds, {@code 0} not waiting at all, unlike that of
+     *                     {@link #setTransmissionTimeout(long)}: nearly everything pending is then reported as dropped
      * @return This builder
      */
     public B setCloseTimeout(long closeTimeout) {
