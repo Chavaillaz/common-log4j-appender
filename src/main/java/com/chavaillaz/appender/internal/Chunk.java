@@ -86,6 +86,15 @@ final class Chunk<T> {
     }
 
     /**
+     * Whether none of these elements failed before.
+     *
+     * @return {@code false} if one of them is sent again
+     */
+    boolean isFirstAttempt() {
+        return runs.stream().allMatch(run -> run.streak() == 0);
+    }
+
+    /**
      * The number of elements of this chunk.
      *
      * @return The number of elements
