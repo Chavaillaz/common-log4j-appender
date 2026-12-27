@@ -17,7 +17,7 @@ group holding them: a test added, renamed or removed changes this list too.
 
 #### Appender
 
-`AbstractLogDeliveryAppenderTest`
+`AbstractLogDeliveryAppenderTest`, `PerMessageErrorHandlerTest`
 
 **Construction**
 
@@ -89,6 +89,15 @@ group holding them: a test added, renamed or removed changes this list too.
 - Reports an event whose task comes back null as dropped, as a task failing to be created
 - Never reports an event as dropped once it has already been handed to the worker
 - Logs nothing of its own failures back into the appender, whatever fails while it delivers an event
+
+**Errors logged**
+
+- Logs a converter failing on every event even after a burst the queue had no room for
+- Logs a message coming again after a minute, along with how many times it came since
+- Logs what was left out of a message that stopped coming, after two minutes or as the appender stops
+- Logs what was left out at a periodic flush of the appender, without waiting for it to stop
+- Leaves the messages past a hundred to the handler of Log4j2, rather than remembering all that vary
+- Throws a failure to the application if the appender ignores none, as the handler of Log4j2 does
 
 **Delivery failing to be created**
 

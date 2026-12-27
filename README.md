@@ -673,9 +673,11 @@ allow 4 x 50 MiB in flight along with 64 MiB pending.
   delivered twice. Any exception thrown while converting or sending a log is reported through Log4j2's
   `StatusLogger` (visible with `-Dlog4j2.debug`, a `status` attribute on the root `<Configuration>` element,
   or a `<StatusListener>`) instead of being silently swallowed, in addition to your
-  `LogDeliveryListener` if configured. Every failed attempt is logged there as a warning with its cause,
-  whether returned or thrown, and documents given up on as an error, so an outage shows from its first
-  failure rather than once documents start being discarded.
+  `LogDeliveryListener` if configured, and so are the events a full queue discards. Each of these messages is logged
+  once a minute at most, with how many times it came since, unless you give the appender an `ErrorHandler` of your
+  own (`setHandler(...)`, before it starts), which receives them all. Every failed attempt is logged there as a
+  warning with its cause, whether returned or thrown, and documents given up on as an error, so an outage shows from
+  its first failure rather than once documents start being discarded.
 - **Its own diagnostics:** everything this library reports about itself goes to that status channel and
   never through an ordinary logger. That is deliberate rather than incidental: an appender is normally
   attached to the root logger, so a warning logged the ordinary way comes straight back as one more
