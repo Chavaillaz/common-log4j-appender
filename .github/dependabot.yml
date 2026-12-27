@@ -5,7 +5,7 @@ updates:
     directory: "/"
     schedule:
       interval: monthly
-    # Only the majors wait here, the grouped one being merged as soon as its build passes
+    # Only an update whose build fails waits here, any other being merged as soon as its build passes
     open-pull-requests-limit: 10
     groups:
       # One pull request for everything compatible, a major update coming on its own, so that it lands as its
@@ -17,6 +17,9 @@ updates:
       # Log4j 2, whose appender API the library is built on: its next major is another API, and changes what the
       # library asks of an application, which is a decision rather than an update
       - dependency-name: "org.apache.logging.log4j:*"
+        update-types: [ "version-update:semver-major" ]
+      # JSpecify, which an application gets with the library, for the same reason
+      - dependency-name: "org.jspecify:jspecify"
         update-types: [ "version-update:semver-major" ]
 
   # The actions the workflows run on, whose major tag is what is pinned, so that only the next major shows up
