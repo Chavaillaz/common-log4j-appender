@@ -9,12 +9,14 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.Filter;
@@ -102,6 +104,8 @@ class DeadLetterListenerTest {
     @Nested
     @DisplayName("JSON lines")
     class JsonLines {
+
+        private static final String REPEATED = "\"<truncated: repeats an earlier part of the document>\"";
 
         @Test
         @DisplayName("Escapes characters JSON requires escaping in string values")
@@ -274,9 +278,80 @@ class DeadLetterListenerTest {
             assertThatNoException().isThrownBy(() -> listener.onDocumentsDropped(List.of(document), "reason"));
 
             // then: the line is still handed over, truncated where the cycle was cut, and still readable
+            assertThat(line()).endsWith(",\"document\":{\"self\":[" + REPEATED + "]}}");
+        }
+
+        @Test
+        @DisplayName("Writes a part of a document again only where it is nested less when they all refer to each other")
+        void testPartsReferringToEachOtherAreNotWrittenEachTime() {
+            // given
+            var reads = new AtomicInteger();
+            Map<String, Object> document = DocumentSizeEstimatorTest.partsReferringToEachOther(3, reads);
+
+            // when
+            listener.onDocumentsDropped(List.of(document), "reason");
+
+            // then: the last one twice, first found in the second one
+            String last = "{\"part0\":" + REPEATED + ",\"part1\":" + REPEATED + ",\"part2\":" + REPEATED + "}";
+            assertThat(line()).endsWith(",\"document\":{\"part0\":" + REPEATED + ",\"part1\":{\"part0\":" + REPEATED
+                    + ",\"part1\":" + REPEATED + ",\"part2\":" + last + "},\"part2\":" + last + "}}");
+            assertThat(reads).hasValue(4);
+        }
+
+        @Test
+        @DisplayName("Writes a value in full although it was first found where part of it is nested too deep")
+        void testValueFirstFoundTooDeepIsWrittenInFull() {
+            // given
+            Map<String, Object> context = Map.of("user", Map.of("name", "alice"));
+            Object deep = context;
+            for (int level = 0; level < 14; level++) {
+                deep = List.of(deep);
+            }
+            Map<String, Object> document = new LinkedHashMap<>();
+            document.put("deep", deep);
+            document.put("context", context);
+
+            // when
+            listener.onDocumentsDropped(List.of(document), "reason");
+
+            // then
+            assertThat(line()).contains("{\"user\":\"<truncated: maximum nesting depth of 16 reached>\"}")
+                    .endsWith(",\"context\":{\"user\":{\"name\":\"alice\"}}}}");
+        }
+
+        @Test
+        @DisplayName("Writes a value once as well when part of it is nested too deep to be written")
+        void testValueNestedTooDeepIsWrittenOnce() {
+            // given: lists deeper than the limit, each holding the next one twice
+            Object nested = "too deep";
+            for (int level = 0; level < 20; level++) {
+                nested = Collections.nCopies(2, nested);
+            }
+
+            // when
+            listener.onDocumentsDropped(List.of(Map.of("nested", nested)), "reason");
+
+            // then
             String line = line();
-            assertThat(line).contains("truncated: maximum nesting depth");
+            assertThat(line.split("maximum nesting depth", -1)).as("Values too deep").hasSize(3);
+            assertThat(line.split("repeats an earlier part", -1)).as("Values written before").hasSize(15);
             assertBalancedJson(line);
+        }
+
+        @Test
+        @DisplayName("Writes a value in full as many times as the document holds it")
+        void testValueHeldSeveralTimesIsWrittenEachTime() {
+            // given
+            List<String> tags = List.of("a", "b");
+            Map<String, Object> document = new LinkedHashMap<>();
+            document.put("tags", tags);
+            document.put("labels", tags);
+
+            // when
+            listener.onDocumentsDropped(List.of(document), "reason");
+
+            // then
+            assertThat(line()).endsWith(",\"document\":{\"tags\":[\"a\",\"b\"],\"labels\":[\"a\",\"b\"]}}");
         }
 
         @Test

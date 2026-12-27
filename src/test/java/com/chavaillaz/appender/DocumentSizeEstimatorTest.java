@@ -4,10 +4,14 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -149,6 +153,90 @@ class DocumentSizeEstimatorTest {
 
         // when / then: bounded depth means this returns rather than blowing the stack
         assertThat(DocumentSizeEstimator.estimate(document)).isPositive();
+    }
+
+    @Test
+    @DisplayName("Measures a part of a document again only where it is nested less when they all refer to each other")
+    void testPartsReferringToEachOtherAreNotMeasuredEachTime() {
+        // given
+        var reads = new AtomicInteger();
+        Map<String, Object> document = partsReferringToEachOther(10, reads);
+
+        // when
+        long estimate = DocumentSizeEstimator.estimate(document);
+
+        // then: each at most once at each of the ten depths it is found at, below the document
+        assertThat(reads).hasValueLessThanOrEqualTo(1 + 10 * 10);
+        assertThat(estimate).isPositive();
+    }
+
+    @Test
+    @DisplayName("Measures a value in full although it was first found where part of it is nested too deep")
+    void testValueFirstFoundTooDeepIsMeasuredInFull() {
+        // given: a text left out by the depth its value is first found at
+        Map<String, Object> context = Map.of("user", Map.of("name", "x".repeat(10_000)));
+        Object deep = context;
+        for (int level = 0; level < 15; level++) {
+            deep = List.of(deep);
+        }
+        Map<String, Object> document = new LinkedHashMap<>();
+        document.put("deep", deep);
+        assertThat(DocumentSizeEstimator.estimate(document)).isLessThan(100);
+
+        // when
+        document.put("context", context);
+
+        // then
+        assertThat(DocumentSizeEstimator.estimate(document)).isGreaterThan(10_000);
+    }
+
+    @Test
+    @DisplayName("Counts a value as many times as the document holds it, without overflowing")
+    void testValueHeldSeveralTimesIsCountedEachTime() {
+        // given
+        List<String> tags = List.of("alpha", "beta");
+        long separate = DocumentSizeEstimator.estimate(Map.of("tags", tags, "labels", new ArrayList<>(tags)));
+        Object nested = tags;
+        for (int level = 0; level < 10; level++) {
+            nested = Collections.nCopies(1_000, nested);
+        }
+
+        // when
+        long shared = DocumentSizeEstimator.estimate(Map.of("tags", tags, "labels", tags));
+        long huge = DocumentSizeEstimator.estimate(Map.of("nested", nested));
+
+        // then
+        assertThat(shared).isEqualTo(separate);
+        assertThat(huge).isGreaterThan(Integer.MAX_VALUE);
+    }
+
+    /**
+     * Builds maps each holding all of them, as a converter putting objects that refer to each other in a document
+     * would, which fail once read a thousand times rather than having a test follow every path through them.
+     *
+     * @param count How many of them to build
+     * @param reads Counts how many times one of them is read
+     * @return The first one
+     */
+    static Map<String, Object> partsReferringToEachOther(int count, AtomicInteger reads) {
+        List<Map<String, Object>> parts = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            parts.add(new LinkedHashMap<>() {
+                @Override
+                public Set<Map.Entry<String, Object>> entrySet() {
+                    if (reads.incrementAndGet() > 1_000) {
+                        throw new IllegalStateException("read too many times");
+                    }
+                    return super.entrySet();
+                }
+            });
+        }
+        for (Map<String, Object> part : parts) {
+            for (int i = 0; i < count; i++) {
+                part.put("part" + i, parts.get(i));
+            }
+        }
+        return parts.getFirst();
     }
 
 }

@@ -573,6 +573,10 @@ group holding them: a test added, renamed or removed changes this list too.
 - Keeps a custom Number rendering as something other than a JSON number as a string
 - Writes the numbers JSON does accept as bare numbers
 - Truncates a self-referential document instead of overflowing the stack
+- Writes a part of a document again only where it is nested less when they all refer to each other
+- Writes a value in full although it was first found where part of it is nested too deep
+- Writes a value once as well when part of it is nested too deep to be written
+- Writes a value in full as many times as the document holds it
 - Truncates a document nested deeper than the limit instead of overflowing the stack
 - Writes nesting up to the depth limit in full
 - Saves the rest of a document when one of its values cannot be rendered
@@ -599,6 +603,9 @@ group holding them: a test added, renamed or removed changes this list too.
 - Follows nested maps and lists rather than counting them as one opaque value
 - Counts an array by its elements rather than as one opaque value
 - Terminates on a document that contains itself instead of recursing forever
+- Measures a part of a document again only where it is nested less when they all refer to each other
+- Measures a value in full although it was first found where part of it is nested too deep
+- Counts a value as many times as the document holds it, without overflowing
 
 **Delivery options**
 

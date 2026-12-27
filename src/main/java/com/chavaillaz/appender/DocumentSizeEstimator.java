@@ -1,6 +1,8 @@
 package com.chavaillaz.appender;
 
+import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.function.LongSupplier;
 
 import org.jspecify.annotations.Nullable;
 
@@ -17,8 +19,9 @@ import org.jspecify.annotations.Nullable;
  * {@code null}, {@link Boolean}, {@link Number}, {@link Map}, {@link Iterable} and array values count as their
  * JSON counterpart, the latter three recursively, and anything else as a JSON string of its
  * {@link String#valueOf(Object)} rendering, as {@link DeadLetterListener} writes them. Escaping is not
- * counted, and nesting is followed to a bounded depth, past which a value counts as zero, so that a document
- * containing itself cannot recurse forever.
+ * counted, and nesting is followed to a bounded depth, past which a value counts as zero. A value the document
+ * holds several times is counted each time, as zero within itself, but measured again only where it is nested less, so
+ * that the time taken grows with the number of values, however they refer to each other.
  */
 public final class DocumentSizeEstimator {
 
@@ -49,13 +52,24 @@ public final class DocumentSizeEstimator {
     private static final int NULL_LENGTH = 4;
 
     /**
-     * Maximum nesting depth followed before a value stops being counted, so that a structure containing
-     * itself does not recurse until the stack runs out. Far deeper than any log document has reason to be.
+     * Maximum nesting depth followed before a value stops being counted, so that a structure nested too deep
+     * does not recurse until the stack runs out. Far deeper than any log document has reason to be.
      */
     private static final int MAX_DEPTH = 16;
 
+    /**
+     * The most the values a value holds count for together, 2 GiB, so that the total cannot overflow however many
+     * times they are held.
+     */
+    private static final long MAX_NESTED_SIZE = Integer.MAX_VALUE;
+
+    /**
+     * The size of each value holding others met in the document. Created for the first one, most documents having none.
+     */
+    private @Nullable Map<Object, NestedSize> nestedSizes;
+
     private DocumentSizeEstimator() {
-        // Static methods only
+        // One per document, for estimate() alone
     }
 
     /**
@@ -65,7 +79,7 @@ public final class DocumentSizeEstimator {
      * @return The estimated size in bytes, never negative
      */
     public static long estimate(@Nullable Map<String, Object> document) {
-        return document == null ? 0 : estimateValue(document, 0);
+        return document == null ? 0 : new DocumentSizeEstimator().estimateObject(document, 0);
     }
 
     /**
@@ -75,7 +89,7 @@ public final class DocumentSizeEstimator {
      * @param depth The nesting depth this value sits at
      * @return The estimated size in bytes
      */
-    private static long estimateValue(@Nullable Object value, int depth) {
+    private long estimateValue(@Nullable Object value, int depth) {
         if (depth > MAX_DEPTH) {
             return 0;
         }
@@ -84,11 +98,36 @@ public final class DocumentSizeEstimator {
             case Boolean bool -> bool ? 4 : 5;
             case Number number -> String.valueOf(number).length();
             case CharSequence text -> utf8Length(text) + STRING_OVERHEAD;
-            case Map<?, ?> map -> estimateObject(map, depth);
-            case Iterable<?> iterable -> estimateArray(iterable, depth);
-            case Object array when array.getClass().isArray() -> estimateArray(JsonWriter.elementsOf(array), depth);
+            case Map<?, ?> map -> estimateNested(map, depth, () -> estimateObject(map, depth));
+            case Iterable<?> iterable -> estimateNested(iterable, depth, () -> estimateArray(iterable, depth));
+            case Object array when array.getClass().isArray() ->
+                    estimateNested(array, depth, () -> estimateArray(JsonWriter.elementsOf(array), depth));
             default -> utf8Length(String.valueOf(value)) + STRING_OVERHEAD;
         };
+    }
+
+    /**
+     * Estimates the encoded size of a value holding others, unless it was met already where it is nested no deeper:
+     * following every reference between values holding each other, down to {@link #MAX_DEPTH}, would take a time
+     * growing with a power of their number.
+     *
+     * @param value    The value to measure, told apart from others by identity
+     * @param depth    The nesting depth this value sits at
+     * @param estimate Estimates its size
+     * @return The estimated size in bytes, {@code 0} while it is being measured
+     */
+    private long estimateNested(Object value, int depth, LongSupplier estimate) {
+        if (nestedSizes == null) {
+            nestedSizes = new IdentityHashMap<>();
+        }
+        NestedSize known = nestedSizes.get(value);
+        if (known != null && known.depth() <= depth) {
+            return known.bytes();
+        }
+        nestedSizes.put(value, new NestedSize(depth, 0));
+        long bytes = Math.min(estimate.getAsLong(), MAX_NESTED_SIZE);
+        nestedSizes.put(value, new NestedSize(depth, bytes));
+        return bytes;
     }
 
     /**
@@ -98,7 +137,7 @@ public final class DocumentSizeEstimator {
      * @param depth The nesting depth this object sits at
      * @return The estimated size in bytes
      */
-    private static long estimateObject(Map<?, ?> map, int depth) {
+    private long estimateObject(Map<?, ?> map, int depth) {
         long size = CONTAINER_OVERHEAD;
         for (Map.Entry<?, ?> entry : map.entrySet()) {
             size += utf8Length(String.valueOf(entry.getKey())) + ENTRY_OVERHEAD;
@@ -114,7 +153,7 @@ public final class DocumentSizeEstimator {
      * @param depth    The nesting depth this array sits at
      * @return The estimated size in bytes
      */
-    private static long estimateArray(Iterable<?> iterable, int depth) {
+    private long estimateArray(Iterable<?> iterable, int depth) {
         long size = CONTAINER_OVERHEAD;
         for (Object element : iterable) {
             size += estimateValue(element, depth + 1) + ELEMENT_OVERHEAD;
@@ -147,6 +186,16 @@ public final class DocumentSizeEstimator {
             }
         }
         return length;
+    }
+
+    /**
+     * The size of a value holding others.
+     *
+     * @param depth The nesting depth it was measured at, the parts nested too deep from there being left out
+     * @param bytes The estimated size in bytes, {@code 0} while it is being measured
+     */
+    private record NestedSize(int depth, long bytes) {
+
     }
 
 }
