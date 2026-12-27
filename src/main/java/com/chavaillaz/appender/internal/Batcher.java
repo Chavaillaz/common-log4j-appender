@@ -89,8 +89,8 @@ public class Batcher<T> {
      * The status logger of Log4j2 rather than an application logger: an appender built on this engine is
      * normally attached to the root logger, where a diagnostic logged the ordinary way comes back as one more
      * element to transmit, whose own failure logs again, in a loop starting when the downstream system goes
-     * down. Visible with {@code -Dlog4j2.debug}, a {@code status} attribute on the configuration, or a
-     * {@code <StatusListener>}.
+     * down. Its errors show on the console, its warnings too with {@code -Dlog4j2.debug} or a {@code status}
+     * attribute on the configuration, unless a {@code StatusListener} registered on it receives them.
      */
     private static final Logger log = StatusLogger.getLogger();
 
