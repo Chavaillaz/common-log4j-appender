@@ -766,11 +766,13 @@ each run.
 ### Releasing
 
 A release is made by the maintainer, from a clean working tree of `master` as it is on GitHub, or of the branch
-of an earlier version (such as `2.2.x`): `sh release.sh` asks for the version, sets it in the POM and in the
-dependency this page shows, and pushes that commit as a tag of the same name. If anything stops it before that
-push, the branch and the tags stay as they were. `master` takes the README naming the new version, and moves to
-the next minor version, such as `2.2.0-SNAPSHOT` after `2.1.0`, unless it builds a later one already, each in a
-commit of its own to push before the next release: Maven sorts the snapshot of a version before its release.
+of an earlier version (such as `2.2.x`): `sh release.sh` asks for the version, offering the one the POM builds
+and asking twice for any other, sets it in the POM and in the dependency this page shows, and pushes that commit
+as a tag of the same name. If anything stops it before that push, the branch and the tags stay as they were. The
+branch then names the new version in its README, and moves on: `master` to the next minor version, such as
+`2.2.0-SNAPSHOT` after `2.1.0`, the branch of an earlier version to the next patch, such as `2.2.2-SNAPSHOT`
+after `2.2.1`, unless it builds a later one already, each in a commit of its own to push before the next
+release: Maven sorts the snapshot of a version before its release.
 Publishing a GitHub release for that tag then starts the [workflow](.github/workflows/maven-publish.yml)
 building, signing and publishing the artifacts to Maven Central, and publishing the JAR to GitHub Packages. The
 same workflow publishes the snapshot of `master` to GitHub Packages once the code quality checks pass on a push,
