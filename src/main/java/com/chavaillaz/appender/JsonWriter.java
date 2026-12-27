@@ -3,6 +3,7 @@ package com.chavaillaz.appender;
 import java.lang.reflect.Array;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
@@ -118,8 +119,8 @@ final class JsonWriter {
                 case Boolean bool -> builder.append(bool);
                 case Number number -> writeJsonNumber(builder, number);
                 case Map<?, ?> map -> writeNested(builder, map, depth, () -> writeJsonObject(builder, map, depth));
-                case Iterable<?> iterable ->
-                        writeNested(builder, iterable, depth, () -> writeJsonArray(builder, iterable, depth));
+                case Collection<?> collection ->
+                        writeNested(builder, collection, depth, () -> writeJsonArray(builder, collection, depth));
                 case Object array when array.getClass().isArray() ->
                         writeNested(builder, array, depth, () -> writeJsonArray(builder, elementsOf(array), depth));
                 default -> writeJsonString(builder, String.valueOf(value));
@@ -197,10 +198,10 @@ final class JsonWriter {
         builder.append('}');
     }
 
-    private void writeJsonArray(StringBuilder builder, Iterable<?> iterable, int depth) {
+    private void writeJsonArray(StringBuilder builder, Collection<?> elements, int depth) {
         builder.append('[');
         boolean first = true;
-        for (Object element : iterable) {
+        for (Object element : elements) {
             if (!first) {
                 builder.append(',');
             }

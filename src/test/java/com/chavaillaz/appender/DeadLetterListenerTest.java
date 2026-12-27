@@ -5,10 +5,13 @@ import static org.assertj.core.api.Assertions.assertThatNoException;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneOffset;
+import java.util.AbstractCollection;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.Iterator;
@@ -198,6 +201,19 @@ class DeadLetterListenerTest {
 
             // then: their content is saved, where "[Ljava.lang.Object;@1b6d3586" saved nothing of it
             assertThat(line()).endsWith(",\"document\":{\"parameters\":[\"a\",1,null],\"codes\":[4,2]}}");
+        }
+
+        @Test
+        @DisplayName("Writes an iterable that is no collection through its text")
+        void testIterableThatIsNoCollectionIsWrittenAsText() {
+            // given: a path iterates over the names it is made of, a single name over itself
+            Map<String, Object> document = Map.of("file", Path.of("orders.csv"));
+
+            // when
+            listener.onDocumentsDropped(List.of(document), "reason");
+
+            // then
+            assertThat(line()).endsWith(",\"document\":{\"file\":\"orders.csv\"}}");
         }
 
         @Test
@@ -443,21 +459,31 @@ class DeadLetterListenerTest {
         @DisplayName("Replaces a collection failing partway through its iteration as a whole, keeping the line valid")
         void testCollectionFailingPartwayIsReplacedWhole() {
             // given: a custom collection whose iteration fails after its first element was written
-            Iterable<String> failingPartway = () -> new Iterator<>() {
-                private boolean first = true;
-
+            Collection<String> failingPartway = new AbstractCollection<>() {
                 @Override
-                public boolean hasNext() {
-                    return true;
+                public Iterator<String> iterator() {
+                    return new Iterator<>() {
+                        private boolean first = true;
+
+                        @Override
+                        public boolean hasNext() {
+                            return true;
+                        }
+
+                        @Override
+                        public String next() {
+                            if (!first) {
+                                throw new ConcurrentModificationException();
+                            }
+                            first = false;
+                            return "written";
+                        }
+                    };
                 }
 
                 @Override
-                public String next() {
-                    if (!first) {
-                        throw new ConcurrentModificationException();
-                    }
-                    first = false;
-                    return "written";
+                public int size() {
+                    return 2;
                 }
             };
             Map<String, Object> document = new LinkedHashMap<>();
