@@ -538,7 +538,7 @@ alert or a metrics library, instead of only reacting to listener callbacks:
   and `DOWN` while the appender is not started, and for good if creating its delivery failed, every event then
   being discarded. It is `RETRYING` as well while documents the downstream system rejected wait for their retry,
   everything else being delivered. It also tells how long ago documents were last accepted, so that an outage
-  lasting too long is told apart from a single failed attempt, or from a few rejected documents.
+  is told apart from a few rejected documents. That time grows while there is nothing to send too.
 - `AbstractLogDeliveryAppender#isBackpressured()` — `true` once the internal queue feeding the background
   thread (bounded by `MaxQueuedEvents`) is full, meaning the very next logging event would evict the oldest
   queued one — an early warning before `onDocumentsDropped` actually fires.
@@ -556,15 +556,26 @@ Gauge.builder("logs.pending", appender, a -> a.getMetrics().pendingDocuments()).
 FunctionCounter.builder("logs.dropped", appender, a -> a.getMetrics().droppedDocuments()).register(registry);
 ```
 
-An alert can tolerate a short outage that retries absorb, and fire on one lasting longer:
+An alert can tolerate a short outage that retries absorb, and fire on one lasting longer. The status then has to
+last as well as the time since the last success: a single failed request after a quiet night would raise the alert
+otherwise. What polls the health, every minute for instance, remembers since when it fails:
 
 ```java
-DeliveryHealth health = appender.getHealth();
-boolean degraded = switch (health.status()) {
-    case UP -> false;
-    case RETRYING, BACKING_OFF -> health.sinceLastSuccess().compareTo(Duration.ofMinutes(5)) >= 0;
-    case DOWN -> true;
-};
+private Instant failingSince;
+
+boolean isDegraded(DeliveryHealth health) {
+    if (health.status() == DeliveryHealth.Status.UP) {
+        failingSince = null;
+        return false;
+    }
+    if (failingSince == null) {
+        failingSince = Instant.now();
+    }
+    Duration failing = Duration.between(failingSince, Instant.now());
+    Duration tolerated = Duration.ofMinutes(5);
+    return health.status() == DeliveryHealth.Status.DOWN
+            || (failing.compareTo(tolerated) >= 0 && health.sinceLastSuccess().compareTo(tolerated) >= 0);
+}
 ```
 
 Keep these signals out of the readiness and liveness probes of the application. An outage of the downstream
