@@ -177,6 +177,11 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     private final @Nullable Duration closeTimeout;
 
     /**
+     * The error handler this appender starts with, unused once the application sets one of its own.
+     */
+    private final PerMessageErrorHandler errorHandler;
+
+    /**
      * The {@link System#nanoTime()} reading when this appender was created, which {@link #getHealth()} counts
      * the time without a success from until a delivery exists.
      */
@@ -224,6 +229,8 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     private AbstractLogDeliveryAppender(String name, @Nullable Filter filter, C configuration, @Nullable String converter,
                                         @Nullable Appender deadLetters) {
         super(name, filter, null, true, Property.EMPTY_ARRAY);
+        this.errorHandler = new PerMessageErrorHandler(this, System::nanoTime);
+        super.setHandler(errorHandler);
         this.logConfiguration = Objects.requireNonNull(configuration, "configuration must not be null");
         DeliveryOptions options = Objects.requireNonNull(configuration.getDeliveryOptions(),
                 "configuration.getDeliveryOptions() must not be null");
@@ -323,6 +330,7 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
         @Override
         public void flush() {
             flushLogDeliveryHandler();
+            errorHandler.logLeftOut(false);
         }
 
         @Override
@@ -742,6 +750,7 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
             // The filter alone, the state of this appender being changed here
             super.stop(timeout, timeUnit, false);
             setStopped();
+            errorHandler.logLeftOut(true);
         }
         return true;
     }
