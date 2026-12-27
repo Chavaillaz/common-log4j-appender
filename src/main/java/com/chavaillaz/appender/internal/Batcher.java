@@ -7,12 +7,14 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -24,6 +26,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
@@ -248,10 +251,18 @@ public class Batcher<T> {
      * The chunks taken out of the pending batch and not handled yet: waiting for a transmission permit, or in
      * flight. Whoever removes one first handles its elements: the result of its transmission, the dispatch that
      * could not start it, which puts it back, or the close, which reports it, the result of its transmission
-     * being ignored after that. A chunk is registered under {@link #lock}, as its batch is taken out, so that a
-     * close never finds elements in neither the pending batch nor here, held by a thread yet to hand them over.
+     * being ignored after that. A chunk is registered as its batch is taken out, and removed as its elements are put
+     * back or discarded, so that a close never finds elements held by a thread yet to hand them over. Guarded by
+     * {@link #lock}.
      */
-    private final Set<Chunk<T>> outstanding = ConcurrentHashMap.newKeySet();
+    private final Set<Chunk<T>> outstanding = new HashSet<>();
+
+    /**
+     * The elements discarded and not reported yet, each chunk with the reason. Whoever removes one first reports it:
+     * the thread that discarded it, once it logged it and told the listener of the failure behind it, or a close
+     * beginning meanwhile. Guarded by {@link #lock}.
+     */
+    private final Map<Chunk<T>, String> unreported = new LinkedHashMap<>();
 
     /**
      * Whether the last completed transmission attempt failed altogether, for {@link #health()}.
@@ -289,13 +300,6 @@ public class Batcher<T> {
      * again.
      */
     private final CountDownLatch closeCompleted = new CountDownLatch(1);
-
-    /**
-     * Whether {@link #reportRemainingAsDropped()} emptied {@link #pending} for good, past which
-     * {@link #requeue(Chunk, boolean, long)} no longer merges elements into a batch nobody looks at.
-     * Guarded by {@link #lock}.
-     */
-    private boolean drained;
 
     /**
      * The {@link System#nanoTime()} reading past which {@link #close(Duration)} stops waiting, or
@@ -390,8 +394,8 @@ public class Batcher<T> {
             Objects.requireNonNull(element, "elements must not contain null");
         }
         List<Chunk<T>> due = null;
-        List<T> discarded = null;
-        List<T> oversized = null;
+        Chunk<T> discarded = null;
+        Chunk<T> oversized = null;
         boolean rejected;
         lock.lock();
         try {
@@ -427,11 +431,11 @@ public class Batcher<T> {
         if (discarded != null) {
             log.warn("Discarding {} oldest {}(s) after exceeding the maximum pending {}s of {}",
                     discarded.size(), elementNoun, elementNoun, maxPendingElements);
-            notifier.droppedInBackground(discarded, "maximum pending " + elementNoun + "s exceeded");
+            report(discarded, notifier::droppedInBackground);
         }
         if (oversized != null) {
             logOversized(oversized);
-            notifier.droppedInBackground(oversized, "maximum pending bytes exceeded");
+            report(oversized, notifier::droppedInBackground);
         }
         if (due != null) {
             dispatch(due);
@@ -504,11 +508,12 @@ public class Batcher<T> {
      * <p>
      * Must be called while holding {@link #lock}.
      *
-     * @return The elements discarded, as an unmodifiable list, or {@code null} if none were
+     * @return The elements discarded, yet to be reported, or {@code null} if none were
      */
-    private @Nullable List<T> trimToCount() {
-        return concat(setAside.trimToCount(Math.max(0, maxPendingElements) - pending.size()),
+    private @Nullable Chunk<T> trimToCount() {
+        List<T> discarded = concat(setAside.trimToCount(Math.max(0, maxPendingElements) - pending.size()),
                 pending.trimToCount(maxPendingElements));
+        return discarded != null ? discard(discarded, "maximum pending " + elementNoun + "s exceeded") : null;
     }
 
     /**
@@ -517,13 +522,15 @@ public class Batcher<T> {
      * <p>
      * Must be called while holding {@link #lock}.
      *
-     * @return The elements discarded, as an unmodifiable list, or {@code null} if none were
+     * @return The elements discarded, yet to be reported, or {@code null} if none were
      */
-    private @Nullable List<T> trimToBytes() {
+    private @Nullable Chunk<T> trimToBytes() {
         if (maxPendingBytes <= 0) {
             return null;
         }
-        return concat(setAside.trimToBytes(maxPendingBytes - pending.bytes()), pending.trimToBytes(maxPendingBytes));
+        List<T> discarded = concat(setAside.trimToBytes(maxPendingBytes - pending.bytes()),
+                pending.trimToBytes(maxPendingBytes));
+        return discarded != null ? discard(discarded, "maximum pending bytes exceeded") : null;
     }
 
     /**
@@ -541,6 +548,41 @@ public class Batcher<T> {
         List<T> all = new ArrayList<>(first);
         all.addAll(second);
         return Collections.unmodifiableList(all);
+    }
+
+    /**
+     * Registers discarded elements, for {@link #report(Chunk, BiConsumer)} to report once the lock is released.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @param elements The elements discarded
+     * @param reason   A short, human-readable explanation of why they were discarded
+     * @return The elements to report
+     */
+    private Chunk<T> discard(List<T> elements, String reason) {
+        Chunk<T> discarded = new Chunk<>(elements, List.of());
+        unreported.put(discarded, reason);
+        return discarded;
+    }
+
+    /**
+     * Reports discarded elements, unless a close began: it then reports them itself before it returns, where the
+     * calling thread might once it returned.
+     *
+     * @param discarded    The elements to report
+     * @param notification Notifies the listener of the elements given, with the reason
+     */
+    private void report(Chunk<T> discarded, BiConsumer<List<T>, String> notification) {
+        String reason;
+        lock.lock();
+        try {
+            reason = closed.get() ? null : unreported.remove(discarded);
+        } finally {
+            lock.unlock();
+        }
+        if (reason != null) {
+            notification.accept(discarded.elements(), reason);
+        }
     }
 
     /**
@@ -564,8 +606,6 @@ public class Batcher<T> {
         if (closed.get()) {
             status = DeliveryHealth.Status.DOWN;
         } else if (isBackingOff()) {
-            // Before the outcome of the last attempt: a success handled while a concurrent failure was, before
-            // that failure held transmissions off, leaves them held off all the same
             status = DeliveryHealth.Status.BACKING_OFF;
         } else if (lastAttemptFailed || rejectedWaiting) {
             status = DeliveryHealth.Status.RETRYING;
@@ -991,70 +1031,57 @@ public class Batcher<T> {
      *
      * @param oversized The elements discarded
      */
-    private void logOversized(List<T> oversized) {
+    private void logOversized(Chunk<T> oversized) {
         log.warn("Discarding {} oldest {}(s) after exceeding the maximum pending size of {} bytes",
                 oversized.size(), elementNoun, maxPendingBytes);
     }
 
     /**
-     * Puts back the elements of a failed (or not attempted) transmission at the front of the current batch,
-     * so they are retried before any newer element, or sets them aside if they are to be sent apart (see
-     * {@link Chunk#isApart()}), discarding the oldest elements in excess if this would grow what is pending past
-     * {@code maxPendingElements} or {@code maxPendingBytes}. Once {@link #close(Duration)} drained the batch, the
-     * elements of a failed transmission are reported as dropped instead, and a chunk never attempted is left to that
-     * close.
+     * Puts back the elements of a transmission never attempted, acquiring its permit being interrupted for instance, at
+     * the front of the current batch, or of what is set aside if they are to be sent apart (see
+     * {@link Chunk#isApart()}), with the failure streaks they had. The oldest elements in excess are discarded if this
+     * would grow what is pending past {@code maxPendingElements} or {@code maxPendingBytes}. Does nothing once a close
+     * reported them.
      *
-     * @param chunk        The elements to put back, with their failure streaks: unchanged if they were never
-     *                     actually attempted, because acquiring a transmission permit was interrupted for instance
-     * @param undispatched Whether the chunk was never attempted, and so still registered in {@link #outstanding}
-     * @param delayMillis  How long the elements to be sent apart wait for, in milliseconds, unless they were never
-     *                     attempted, which leaves them due
+     * @param chunk The chunk to put back
      */
-    private void requeue(Chunk<T> chunk, boolean undispatched, long delayMillis) {
-        List<T> discarded = null;
-        List<T> oversized = null;
-        List<T> abandoned = null;
+    private void requeue(Chunk<T> chunk) {
+        Chunk<T> discarded;
+        Chunk<T> oversized;
         lock.lock();
         try {
-            if (undispatched && (drained || !outstanding.remove(chunk))) {
-                // Left to the close that drained the batch, which reports the chunks still registered on its own
-                // thread, before it returns: reported here, they could be once it returned
+            if (!outstanding.remove(chunk)) {
                 return;
             }
-            if (drained) {
-                // Nothing would ever transmit or report them: a transmission handing its elements back once
-                // close() drained the batch
-                abandoned = chunk.elements();
+            if (chunk.isApart()) {
+                setAside.prepend(chunk, System.nanoTime());
             } else {
-                if (!chunk.isApart()) {
-                    pending.prepend(chunk);
-                } else if (undispatched) {
-                    setAside.prepend(chunk, System.nanoTime());
-                } else {
-                    setAside.append(chunk, System.nanoTime() + MILLISECONDS.toNanos(delayMillis));
-                }
-                discarded = trimToCount();
-                oversized = trimToBytes();
+                pending.prepend(chunk);
             }
+            discarded = trimToCount();
+            oversized = trimToBytes();
         } finally {
             lock.unlock();
         }
-        // Outside the lock, which accumulating the next batch needs, and directly: this runs where a
-        // transmission completed, or where a dispatch failed while closing
-        if (abandoned != null) {
-            log.error("Discarding {} {}(s) put back after this engine was closed, they were never successfully transmitted",
-                    abandoned.size(), elementNoun);
-            notifier.dropped(abandoned, "still pending when closed");
-            return;
-        }
+        reportExcess(discarded, oversized);
+    }
+
+    /**
+     * Logs and reports the elements discarded for lack of room as others were put back, on the calling thread: where a
+     * transmission completed, or where a dispatch failed while closing.
+     *
+     * @param discarded The elements in excess of {@code maxPendingElements}, or {@code null} if there are none
+     * @param oversized The elements in excess of {@code maxPendingBytes}, or {@code null} if there are none
+     */
+    private void reportExcess(@Nullable Chunk<T> discarded, @Nullable Chunk<T> oversized) {
         if (discarded != null) {
             log.warn("Discarding {} oldest {}(s) after exceeding the maximum pending {}s of {} while retrying",
                     discarded.size(), elementNoun, elementNoun, maxPendingElements);
-            notifier.dropped(discarded, "maximum pending " + elementNoun + "s exceeded");
+            report(discarded, notifier::dropped);
         }
         if (oversized != null) {
             logOversized(oversized);
-            notifier.dropped(oversized, "maximum pending bytes exceeded");
+            report(oversized, notifier::dropped);
         }
     }
 
@@ -1074,7 +1101,7 @@ public class Batcher<T> {
             }
         }
         for (Chunk<T> chunk : undispatched.reversed()) {
-            requeue(chunk, true, 0);
+            requeue(chunk);
         }
     }
 
@@ -1167,20 +1194,15 @@ public class Batcher<T> {
      */
     private void handleOutcome(Chunk<T> chunk, @Nullable TransmissionResult<T> result, @Nullable Throwable throwable,
                                long startNanos) {
+        long durationMillis = (System.nanoTime() - startNanos) / 1_000_000;
         try {
-            if (!outstanding.remove(chunk)) {
-                log.debug("Ignoring the result of a transmission of {} {}(s) that closing reported as dropped already",
-                        chunk.size(), elementNoun);
-                return;
-            }
-            long durationMillis = (System.nanoTime() - startNanos) / 1_000_000;
             handleResult(chunk, normalizeResult(chunk, result, throwable), durationMillis);
         } catch (Throwable e) {
             // Defensive: a bug in handleResult(), or a result inconsistent with the chunk, degrades it to
             // a failure rather than losing it without a trace
             log.warn("Unhandled exception while processing the result of a transmitted batch of {} {}(s), treating it as a failure",
                     chunk.size(), elementNoun, e);
-            onTransmissionFailure(chunk, true, e);
+            onTransmissionFailure(chunk, chunk, e, durationMillis);
         } finally {
             endTransmission(chunk);
         }
@@ -1213,9 +1235,8 @@ public class Batcher<T> {
     }
 
     /**
-     * Handles a transmission result: notifies the listener of what succeeded and failed, and retries or
-     * gives up on what failed through {@link #onTransmissionFailure(Chunk, boolean, Throwable)}, which for a
-     * {@link TransmissionResult.PartialFailure} is only the elements it rejected, matched by reference.
+     * Handles a transmission result, a {@link TransmissionResult.PartialFailure} failing for the elements it rejected
+     * only, matched by reference.
      *
      * @param chunk          The chunk that was transmitted, with the failure streaks its elements had before
      * @param result         The (normalized) result of the attempt
@@ -1223,8 +1244,9 @@ public class Batcher<T> {
      */
     private void handleResult(Chunk<T> chunk, TransmissionResult<T> result, long durationMillis) {
         switch (result) {
-            case TransmissionResult.Success<T> success -> onTransmissionSuccess(chunk.size(), durationMillis);
-            case TransmissionResult.Failure<T> failure -> onTransmissionFailure(chunk, true, failure.cause());
+            case TransmissionResult.Success<T> success -> onTransmissionSuccess(chunk, durationMillis);
+            case TransmissionResult.Failure<T> failure ->
+                    onTransmissionFailure(chunk, chunk, failure.cause(), durationMillis);
             case TransmissionResult.PartialFailure<T> partial -> {
                 Chunk.Partition<T> partition = chunk.partition(partial.rejected());
                 Chunk<T> rejected = partition.rejected();
@@ -1236,76 +1258,138 @@ public class Batcher<T> {
                             partition.foreign(), elementNoun, chunk.size());
                 }
                 if (rejected.size() == 0) {
-                    onTransmissionSuccess(chunk.size(), durationMillis);
-                    return;
+                    onTransmissionSuccess(chunk, durationMillis);
+                } else {
+                    onTransmissionFailure(chunk, rejected, partial.cause(), durationMillis);
                 }
-                List<T> accepted = partition.accepted();
-                if (!accepted.isEmpty()) {
-                    onTransmissionSuccess(accepted.size(), durationMillis);
-                }
-                onTransmissionFailure(rejected, accepted.isEmpty(), partial.cause());
             }
         }
     }
 
     /**
-     * Handles a transmission attempt successful in whole or in part, the transport answering either way: clears the
-     * failure and backoff state, so the next batch is transmitted at the first opportunity again, and notifies the
-     * listener.
+     * Takes a transmitted chunk out of the registry for its result to be handled, unless a close reported it.
+     * <p>
+     * Must be called while holding {@link #lock}, until its elements are where a close finds them.
      *
-     * @param count          The number of elements accepted
+     * @param chunk The chunk that was transmitted
+     * @return {@code false} if its result is to be ignored
+     */
+    private boolean settle(Chunk<T> chunk) {
+        if (!outstanding.remove(chunk)) {
+            log.debug("Ignoring the result of a transmission of {} {}(s) that closing reported as dropped already",
+                    chunk.size(), elementNoun);
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Handles a successful transmission attempt, and notifies the listener.
+     *
+     * @param chunk          The chunk that was transmitted
      * @param durationMillis The time the transmission took, in milliseconds
      */
-    private void onTransmissionSuccess(int count, long durationMillis) {
+    private void onTransmissionSuccess(Chunk<T> chunk, long durationMillis) {
+        lock.lock();
+        try {
+            if (!settle(chunk)) {
+                return;
+            }
+            recordSuccess(chunk.size());
+        } finally {
+            lock.unlock();
+        }
+        notifier.succeeded(chunk.size(), durationMillis);
+    }
+
+    /**
+     * Records that the transport answered, accepting elements: clears the failure and backoff state, so the next batch
+     * is transmitted at the first opportunity again.
+     * <p>
+     * Must be called while holding {@link #lock}.
+     *
+     * @param count The number of elements accepted
+     */
+    private void recordSuccess(int count) {
         transmittedElements.add(count);
         lastSuccessNanos = System.nanoTime();
         lastAttemptFailed = false;
         transmissionFailed = false;
         failedProbes.set(0);
         retryNotBeforeNanos = NO_BACKOFF;
-        notifier.succeeded(count, durationMillis);
     }
 
     /**
-     * Handles a failed transmission attempt: notifies the listener, logs it with its cause, then discards the given
-     * elements that reached {@code maxConsecutiveFailures}, each counting its own failures, and puts the others back
-     * for a later retry, holding off the next attempt for as long as {@link #backoff} decides, or these elements
-     * alone if they are sent apart (see {@link Chunk#isApart()}).
+     * Handles a transmission attempt that failed, in whole or in part: discards the elements that reached
+     * {@code maxConsecutiveFailures}, each counting its own failures, and puts the others back at the front of the
+     * current batch, so they are retried before any newer element, holding off the next attempt for as long as
+     * {@link #backoff} decides, or sets them aside for that long if they are to be sent apart (see
+     * {@link Chunk#isApart()}). Only once all of that is done, at once, is the failure logged and the listener
+     * notified: a close finds every element however long the listener takes.
      *
-     * @param chunk      The elements that failed to be transmitted, with the failure streaks they had before
-     * @param altogether Whether the transport accepted nothing else of the request
-     * @param cause      The exception responsible for the failure, or {@code null} if none was reported
+     * @param chunk          The chunk that was transmitted
+     * @param rejected       Its elements that were not accepted, with the failure streaks they had before
+     * @param cause          The exception responsible for the failure, or {@code null} if none was reported
+     * @param durationMillis The time the transmission took, in milliseconds
      */
-    private void onTransmissionFailure(Chunk<T> chunk, boolean altogether, @Nullable Throwable cause) {
-        if (altogether) {
-            lastAttemptFailed = true;
+    private void onTransmissionFailure(Chunk<T> chunk, Chunk<T> rejected, @Nullable Throwable cause,
+                                       long durationMillis) {
+        int accepted = chunk.size() - rejected.size();
+        Chunk.AfterFailure<T> outcome = rejected.afterFailure(maxConsecutiveFailures);
+        Chunk<T> retried = outcome.retried();
+        // Without the lock, the policy being code of the application
+        long delayMillis = retried.size() > 0 ? retryDelayMillis(outcome.highestStreak()) : 0;
+        Chunk<T> givenUp = null;
+        Chunk<T> discarded = null;
+        Chunk<T> oversized = null;
+        lock.lock();
+        try {
+            if (!settle(chunk)) {
+                return;
+            }
+            if (accepted > 0) {
+                recordSuccess(accepted);
+            } else {
+                lastAttemptFailed = true;
+            }
+            failedTransmissions.increment();
+            if (!rejected.isApart()) {
+                transmissionFailed = true;
+            }
+            if (!outcome.givenUp().isEmpty()) {
+                givenUp = discard(outcome.givenUp(), "maximum consecutive transmission failures exceeded");
+            }
+            if (retried.size() > 0) {
+                if (retried.isApart()) {
+                    setAside.append(retried, System.nanoTime() + MILLISECONDS.toNanos(delayMillis));
+                } else {
+                    pending.prepend(retried);
+                    applyBackoff(delayMillis);
+                }
+                discarded = trimToCount();
+                oversized = trimToBytes();
+            }
+        } finally {
+            lock.unlock();
         }
-        if (!chunk.isApart()) {
-            transmissionFailed = true;
-        }
-        notifier.failed(chunk.size(), cause);
-        failedTransmissions.increment();
-        Chunk.AfterFailure<T> outcome = chunk.afterFailure(maxConsecutiveFailures);
 
-        List<T> givenUp = outcome.givenUp();
-        if (!givenUp.isEmpty()) {
+        if (accepted > 0) {
+            notifier.succeeded(accepted, durationMillis);
+        }
+        notifier.failed(rejected.size(), cause);
+        if (givenUp != null) {
             log.error("Giving up on {} {}(s) after {} consecutive failed transmission attempts, they will be discarded",
                     givenUp.size(), elementNoun, maxConsecutiveFailures, cause);
             // Directly, under the permit the transmission still holds, so that awaitPendingTransmissions()
             // waits for it too
-            notifier.dropped(givenUp, "maximum consecutive transmission failures exceeded");
+            report(givenUp, notifier::dropped);
         }
-        Chunk<T> retried = outcome.retried();
         if (retried.size() > 0) {
             // Every attempt, a listener being otherwise the only way to learn of an outage before it costs
             // elements
             log.warn("Failed to transmit {} {}(s), {} consecutive failure(s) so far, retrying later",
                     retried.size(), elementNoun, outcome.highestStreak(), cause);
-            long delayMillis = retryDelayMillis(outcome.highestStreak());
-            if (!retried.isApart()) {
-                applyBackoff(delayMillis);
-            }
-            requeue(retried, false, delayMillis);
+            reportExcess(discarded, oversized);
         }
     }
 
@@ -1319,7 +1403,7 @@ public class Batcher<T> {
         try {
             return Math.max(0, backoff.delayMillis(consecutiveFailures));
         } catch (Throwable e) {
-            // Throwable: anything escaping would skip the requeue() keeping the elements
+            // Throwable: anything escaping would keep the elements from being put back
             log.warn("Unhandled exception thrown by a BackoffPolicy, retrying without backing off", e);
             return 0;
         }
@@ -1328,6 +1412,8 @@ public class Batcher<T> {
     /**
      * Holds off the next transmission for the given delay, only ever pushing the deadline further out: a shorter
      * delay, of another chunk failing for the first time, must not cut short a longer one.
+     * <p>
+     * Must be called while holding {@link #lock}.
      *
      * @param delayMillis The delay in milliseconds, {@code 0} for none
      */
@@ -1337,14 +1423,9 @@ public class Batcher<T> {
         }
 
         long deadline = System.nanoTime() + MILLISECONDS.toNanos(delayMillis);
-        lock.lock();
-        try {
-            long current = retryNotBeforeNanos;
-            if (current == NO_BACKOFF || deadline - current > 0) {
-                retryNotBeforeNanos = deadline;
-            }
-        } finally {
-            lock.unlock();
+        long current = retryNotBeforeNanos;
+        if (current == NO_BACKOFF || deadline - current > 0) {
+            retryNotBeforeNanos = deadline;
         }
         log.debug("Holding off the next transmission for {}ms", delayMillis);
     }
@@ -1366,7 +1447,7 @@ public class Batcher<T> {
      * function can be released right after. It also waits for the listener to return from the notifications of
      * elements dropped before, which run on threads of their own that the JVM exiting once closed would cut short.
      * <p>
-     * What is still pending once that wait is over, put back by a failing final transmission, held by one not
+     * What is left once that wait is over, put back or given up on by a failing final transmission, held by one not
      * completed in time, or by a thread still waiting to transmit it, is reported through
      * {@link BatcherListener#onDropped(List, String)} before this returns, giving a dead-letter sink a last chance
      * to save it. A transmission completing later has its result ignored, its
@@ -1421,7 +1502,6 @@ public class Batcher<T> {
             // Past it, a drop is notified on the thread dropping its elements, so that the wait misses none
             notifier.awaitDropNotifications(nanosUntilCloseDeadline());
             reportRemainingAsDropped();
-            reportOutstandingAsDropped();
         }
     }
 
@@ -1445,18 +1525,42 @@ public class Batcher<T> {
     }
 
     /**
+     * Reports what is left once closed as dropped, on the calling thread, the executor being shut down by then: what
+     * was discarded and not reported yet, what is still pending or set aside, and the chunks still registered. All of
+     * it is taken out at once, as the results still arriving move elements from one to the other.
+     */
+    private void reportRemainingAsDropped() {
+        Map<Chunk<T>, String> discarded;
+        List<T> remaining;
+        List<Chunk<T>> taken;
+        lock.lock();
+        try {
+            discarded = new LinkedHashMap<>(unreported);
+            unreported.clear();
+            pending.prepend(setAside.takeAll());
+            remaining = pending.drain();
+            taken = new ArrayList<>(outstanding);
+            outstanding.clear();
+        } finally {
+            lock.unlock();
+        }
+        discarded.forEach((chunk, reason) -> notifier.dropped(chunk.elements(), reason));
+        if (!remaining.isEmpty()) {
+            log.error("Discarding {} {}(s) still pending once closed, they were never successfully transmitted",
+                    remaining.size(), elementNoun);
+            notifier.dropped(remaining, "still pending when closed");
+        }
+        reportOutstandingAsDropped(taken);
+    }
+
+    /**
      * Reports the elements of the chunks still registered once closed as dropped, on the calling thread: those a
      * thread still waits to transmit, never attempted, rather than leaving them to that thread, and those of the
      * transmissions still in flight, rather than losing them along with a transport that never answers.
+     *
+     * @param taken The chunks, in any order
      */
-    private void reportOutstandingAsDropped() {
-        List<Chunk<T>> taken = new ArrayList<>();
-        for (Chunk<T> chunk : outstanding) {
-            // Unless the result of its transmission, arriving meanwhile, removed it first to handle its elements
-            if (outstanding.remove(chunk)) {
-                taken.add(chunk);
-            }
-        }
+    private void reportOutstandingAsDropped(List<Chunk<T>> taken) {
         // Oldest first, the registry keeping no order
         taken.sort(Comparator.comparingLong(Chunk::sequence));
         List<T> unsent = new ArrayList<>();
@@ -1474,29 +1578,6 @@ public class Batcher<T> {
                     inFlight.size(), elementNoun);
             notifier.dropped(Collections.unmodifiableList(inFlight), "still in flight when closed");
         }
-    }
-
-    /**
-     * Reports what is left in the pending batch once closed, and what is still set aside, as dropped, on the calling
-     * thread, the executor being shut down by then.
-     */
-    private void reportRemainingAsDropped() {
-        List<T> remaining;
-        lock.lock();
-        try {
-            // Raised for an empty batch too, so that a later requeue reports its elements
-            drained = true;
-            pending.prepend(setAside.takeAll());
-            if (pending.isEmpty()) {
-                return;
-            }
-            remaining = pending.drain();
-        } finally {
-            lock.unlock();
-        }
-        log.error("Discarding {} {}(s) still pending once closed, they were never successfully transmitted",
-                remaining.size(), elementNoun);
-        notifier.dropped(remaining, "still pending when closed");
     }
 
     /**

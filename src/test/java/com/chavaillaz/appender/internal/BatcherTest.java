@@ -26,7 +26,9 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 
@@ -3086,91 +3088,104 @@ class BatcherTest {
         }
 
         @Test
-        @DisplayName("Reports elements a failed transmission hands back after closing drained the batch")
-        void testElementsRequeuedAfterCloseDrainedAreReported() throws Exception {
-            // given: a transport failing at once, and a listener holding up the handling of that failure until
-            // closing drained the batch, which the element is only put back into afterwards
-            var dropped = new CopyOnWriteArrayList<String>();
-            var reasons = new CopyOnWriteArrayList<String>();
-            var failing = new CountDownLatch(1);
-            var resume = new CountDownLatch(1);
-            Batcher<String> batcher = Batcher.<String>builder()
+        @DisplayName("Reports what a failed transmission puts back before returning, its listener still being told of it")
+        void testElementsPutBackAreReportedBeforeReturning() throws Exception {
+            // when
+            List<String> dropped = closeWhileToldOfAFailure(Batcher.<String>builder()
                     .flushThreshold(1)
                     .maxConsecutiveFailures(0)
-                    .transport(elements -> completedFuture(TransmissionResult.failure(null)))
-                    .listener(new BatcherListener<>() {
-                        @Override
-                        public void onFailed(int count, Throwable cause) {
-                            failing.countDown();
-                            try {
-                                resume.await();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
+                    .transport(elements -> completedFuture(TransmissionResult.failure(null))),
+                    batcher -> batcher.add(List.of("a")));
 
-                        @Override
-                        public void onDropped(List<String> elements, String reason) {
-                            dropped.addAll(elements);
-                            reasons.add(reason);
-                        }
-                    })
-                    .build();
-            batcher.add(List.of("late"));
-            assertThat(failing.await(2, SECONDS)).as("The transmission should have failed").isTrue();
-
-            // when: closing gives up waiting for the handling of that failure, which then puts the element back
-            batcher.close(Duration.ofMillis(200));
-            assertThat(dropped).as("The element is still held by the handling of its failure").isEmpty();
-            resume.countDown();
-            awaitDropped(dropped, 1);
-
-            // then: it is reported rather than merged back into a batch nobody will ever look at again
-            assertThat(dropped).containsExactly("late");
-            assertThat(reasons).containsExactly("still pending when closed");
+            // then
+            assertThat(dropped).containsExactly("still pending when closed: [a]");
         }
 
         @Test
-        @DisplayName("Reports elements a transmission accepted in part hands back after closing drained the batch")
-        void testElementsRejectedAfterCloseDrainedAreReported() throws Exception {
-            // given: a listener holding up the handling of what was rejected until closing drained the batch
-            var dropped = new CopyOnWriteArrayList<String>();
-            var reasons = new CopyOnWriteArrayList<String>();
-            var failing = new CountDownLatch(1);
-            var resume = new CountDownLatch(1);
-            Batcher<String> batcher = Batcher.<String>builder()
+        @DisplayName("Reports what a transmission accepted in part puts back before returning, its listener still being told of it")
+        void testElementsRejectedAreReportedBeforeReturning() throws Exception {
+            // when
+            List<String> dropped = closeWhileToldOfAFailure(Batcher.<String>builder()
                     .flushThreshold(2)
-                    .transport(rejectingPoison(new ArrayList<>()))
-                    .listener(new BatcherListener<>() {
-                        @Override
-                        public void onFailed(int count, @Nullable Throwable cause) {
-                            failing.countDown();
-                            try {
-                                resume.await();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
+                    .transport(rejectingPoison(new ArrayList<>())),
+                    batcher -> batcher.add(List.of("a", "poison")));
 
-                        @Override
-                        public void onDropped(List<String> elements, String reason) {
-                            reasons.add(reason);
-                            dropped.addAll(elements);
-                        }
-                    })
-                    .build();
-            batcher.add(List.of("a", "poison"));
-            assertThat(failing.await(2, SECONDS)).as("The transmission should have failed in part").isTrue();
+            // then: the rejected one, and not the accepted one
+            assertThat(dropped).containsExactly("still pending when closed: [poison]");
+        }
 
-            // when: closing gives up waiting for the handling of that failure, which then hands the element back
-            batcher.close(Duration.ofMillis(200));
-            assertThat(dropped).as("The element is still held by the handling of its failure").isEmpty();
-            resume.countDown();
-            awaitDropped(dropped, 1);
+        @Test
+        @DisplayName("Reports what a failed transmission gives up on before returning, its listener still being told of it")
+        void testElementsGivenUpOnAreReportedBeforeReturning() throws Exception {
+            // when
+            List<String> dropped = closeWhileToldOfAFailure(Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxConsecutiveFailures(1)
+                    .transport(elements -> completedFuture(TransmissionResult.failure(null))),
+                    batcher -> batcher.add(List.of("a", "b")));
 
-            // then: it is reported rather than set aside for a flush that never comes, and the accepted one is not
-            assertThat(dropped).containsExactly("poison");
-            assertThat(reasons).containsExactly("still pending when closed");
+            // then
+            assertThat(dropped).containsExactly("maximum consecutive transmission failures exceeded: [a, b]");
+        }
+
+        @Test
+        @DisplayName("Reports what a failed transmission leaves no room for before returning, its listener still being told of it")
+        void testElementsInExcessAreReportedBeforeReturning() throws Exception {
+            // when: an element added during the transmission, which puts back one more than may be pending with it
+            var transmission = new CompletableFuture<TransmissionResult<String>>();
+            List<String> dropped = closeWhileToldOfAFailure(Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxPendingElements(2)
+                    .transport(elements -> transmission), batcher -> {
+                batcher.add(List.of("a", "b"));
+                batcher.add(List.of("c"));
+                transmission.complete(TransmissionResult.failure(null));
+            });
+
+            // then
+            assertThat(dropped).containsExactly(
+                    "maximum pending elements exceeded: [a]",
+                    "still pending when closed: [b, c]");
+        }
+
+        /**
+         * Closes an engine, with no time to wait, while its listener is still being told of a failed transmission.
+         *
+         * @param builder The settings of the engine
+         * @param failure Adds elements whose transmission fails
+         * @return What the close reported as dropped, each with its reason, checked to be all that ever is
+         */
+        private static List<String> closeWhileToldOfAFailure(BatcherBuilder<String> builder,
+                                                             Consumer<Batcher<String>> failure) throws Exception {
+            var dropped = new CopyOnWriteArrayList<String>();
+            var failed = new CountDownLatch(1);
+            var closed = new CountDownLatch(1);
+            // A single permit, held until the listener returns: the last flush of the close sends nothing
+            Batcher<String> batcher = builder.maxConcurrentTransmissions(1).listener(new BatcherListener<>() {
+                @Override
+                public void onFailed(int count, @Nullable Throwable cause) {
+                    failed.countDown();
+                    try {
+                        closed.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+
+                @Override
+                public void onDropped(List<String> elements, String reason) {
+                    dropped.add(reason + ": " + elements);
+                }
+            }).build();
+            failure.accept(batcher);
+            assertThat(failed.await(2, SECONDS)).as("The transmission should have failed").isTrue();
+
+            batcher.close(Duration.ZERO);
+            List<String> reported = List.copyOf(dropped);
+            closed.countDown();
+            batcher.awaitPendingTransmissions();
+            assertThat(dropped).as("Nothing should be reported once closed").isEqualTo(reported);
+            return reported;
         }
 
         @Test
@@ -4229,53 +4244,31 @@ class BatcherTest {
         }
 
         @Test
-        @DisplayName("Reports itself backing off while a failure holds transmissions off, whatever succeeded meanwhile")
-        void testHealthReportsTheBackoffOfAFailureHandledAlongASuccess() throws Exception {
-            // given: a failure whose handling is held up between its notification and the backoff it decides
-            var attempts = new AtomicInteger();
-            var failing = new CountDownLatch(1);
-            var resume = new CountDownLatch(1);
-            var succeeded = new CountDownLatch(1);
-            Batcher<String> batcher = Batcher.<String>builder()
+        @DisplayName("Reports itself backing off, the elements pending again, by the time its listener is told of a failure")
+        void testHealthReportsTheBackoffToAListenerToldOfAFailure() throws Exception {
+            // given
+            var batcher = new AtomicReference<Batcher<String>>();
+            var states = new CopyOnWriteArrayList<String>();
+            batcher.set(Batcher.<String>builder()
                     .flushThreshold(1)
                     .maxConsecutiveFailures(0)
                     .backoff(consecutiveFailures -> 60_000)
-                    .transport(elements -> {
-                        attempts.incrementAndGet();
-                        return completedFuture(elements.contains("fails") ? TransmissionResult.failure(null) : TransmissionResult.success());
-                    })
+                    .transport(elements -> completedFuture(TransmissionResult.failure(null)))
                     .listener(new BatcherListener<>() {
                         @Override
-                        public void onSucceeded(int count, long durationMillis) {
-                            succeeded.countDown();
-                        }
-
-                        @Override
-                        public void onFailed(int count, Throwable cause) {
-                            failing.countDown();
-                            try {
-                                resume.await();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                            }
+                        public void onFailed(int count, @Nullable Throwable cause) {
+                            states.add(batcher.get().health().status() + ", pending " + batcher.get().metrics().pendingElements());
                         }
                     })
-                    .build();
-            batcher.add(List.of("fails"));
-            assertThat(failing.await(2, SECONDS)).as("The first transmission should have failed").isTrue();
+                    .build());
 
-            // when: a concurrent transmission succeeds before that failure holds transmissions off
-            batcher.add(List.of("succeeds"));
-            assertThat(succeeded.await(2, SECONDS)).as("The second transmission should have succeeded").isTrue();
-            resume.countDown();
-            batcher.awaitPendingTransmissions();
+            // when
+            batcher.get().add(List.of("a"));
+            batcher.get().awaitPendingTransmissions();
 
-            // then: transmissions are held off, as the health says, which used to report the success instead
-            batcher.flush();
-            batcher.awaitPendingTransmissions();
-            assertThat(attempts.get()).as("The retry should have been held off by the backoff").isEqualTo(2);
-            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.BACKING_OFF);
-            batcher.close(Duration.ZERO);
+            // then: nothing of a failure is left to do by the time it is told of
+            assertThat(states).containsExactly("BACKING_OFF, pending 1");
+            batcher.get().close(Duration.ZERO);
         }
 
         @Test
