@@ -10,10 +10,10 @@ import org.jspecify.annotations.Nullable;
  * which is down, overloaded or rate-limiting is not hit again by the very traffic it is struggling with.
  * <p>
  * Consulted after a failed attempt with the highest failure streak among the elements it puts back for a retry
- * ({@code 1} after their first failure), or with how many attempts failed in a row for those of a batch at a pending
- * limit, which carry another element each. Holding off delays newly accumulated elements too: the point is to stop
- * sending for a while, not to reorder what is sent. The elements a transport rejected while it accepted others of the
- * same request wait on their own instead, everything else being sent meanwhile.
+ * ({@code 1} after their first failure, or if there are none), or with how many attempts failed in a row for those of
+ * a batch at a pending limit, which carry another element each. Holding off delays newly accumulated elements too: the
+ * point is to stop sending for a while, not to reorder what is sent. The elements a transport rejected while it
+ * accepted others of the same request wait on their own instead, everything else being sent meanwhile.
  *
  * @see #exponential(Duration, Duration)
  */

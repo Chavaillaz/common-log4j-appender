@@ -275,9 +275,10 @@ public final class DeliveryOptions {
      * Base delay before retrying after a failed transmission, doubling with each consecutive failure up to
      * {@link #maxRetryBackoff()}, each delay being drawn at random up to that value, so that instances losing
      * the same system do not retry in lockstep. Newly accumulated documents are held back too while it is in
-     * effect, except after a request accepted in part, whose rejected documents alone wait for it. Defaults to one
-     * second; {@link Duration#ZERO} disables it, leaving the retry of a batch, however full, to the next flush, and it
-     * cannot be negative.
+     * effect, except after a request accepted in part, whose rejected documents alone wait for it. With a
+     * {@link #flushThreshold()} and a {@link #maxConsecutiveFailures()} of {@code 1}, where nothing is retried, it
+     * holds them back once a hundred requests failed in a row. Defaults to one second; {@link Duration#ZERO} disables
+     * it, leaving the retry of a batch, however full, to the next flush, and it cannot be negative.
      *
      * @return The base retry delay
      */

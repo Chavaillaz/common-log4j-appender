@@ -1,5 +1,6 @@
 package com.chavaillaz.appender.internal;
 
+import static com.chavaillaz.appender.internal.Batcher.OUTAGE_FAILURES;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -31,6 +32,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.status.StatusData;
@@ -267,6 +269,260 @@ class BatcherTest {
 
             // then: retrying resumes on its own, without any further prompting
             assertThat(attempts.get()).isEqualTo(2);
+        }
+
+        @Test
+        @DisplayName("Backs off without batching once a hundred requests failed in a row, with nothing to retry")
+        void testBacksOffWithNothingToRetry() throws Exception {
+            // given: a transport that is down, and a single attempt per element
+            var attempts = new AtomicInteger();
+            Batcher<String> batcher = sendingOneByOne(failingFirst(Integer.MAX_VALUE, attempts))
+                    .maxRequestElements(0)
+                    .maxConsecutiveFailures(1)
+                    .build();
+
+            // when
+            for (String element : elements(OUTAGE_FAILURES + 5)) {
+                batcher.add(List.of(element));
+                batcher.awaitPendingTransmissions();
+            }
+
+            // then: the last ones wait
+            assertThat(attempts).hasValue(OUTAGE_FAILURES);
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(5);
+            assertThat(batcher.health().status()).isEqualTo(DeliveryHealth.Status.BACKING_OFF);
+
+            // when
+            batcher.close();
+
+            // then: they went in one last request
+            assertThat(attempts).hasValue(OUTAGE_FAILURES + 1);
+        }
+
+        @ParameterizedTest(name = "by a flush: {0}")
+        @ValueSource(booleans = {true, false})
+        @DisplayName("Sends each element held back alone with a single attempt, one failing taking no other with it")
+        void testSendsElementsHeldBackAloneWithASingleAttempt(boolean flushed) throws Exception {
+            // given: a transport that is down, but for a transmission still in flight
+            var slowAnswer = new CompletableFuture<TransmissionResult<String>>();
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = sendingOneByOne(elements -> {
+                        transmitted.add(elements);
+                        return elements.contains("slow")
+                                ? slowAnswer
+                                : completedFuture(TransmissionResult.failure(null));
+                    })
+                    .maxRequestElements(0)
+                    .maxConcurrentTransmissions(2)
+                    .maxConsecutiveFailures(1)
+                    .build();
+            batcher.add(List.of("slow"));
+            elements(OUTAGE_FAILURES).forEach(element -> batcher.add(List.of(element)));
+            awaitStatus(batcher, DeliveryHealth.Status.BACKING_OFF);
+            batcher.add(List.of("a"));
+            batcher.add(List.of("b"));
+
+            // when: its success ends the backoff
+            slowAnswer.complete(TransmissionResult.success());
+            batcher.awaitPendingTransmissions();
+            if (flushed) {
+                batcher.flush();
+            } else {
+                batcher.add(List.of("c"));
+            }
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).contains(List.of("a"), List.of("b"));
+
+            // when: others are added together, none waiting before them
+            batcher.add(List.of("d", "e"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).contains(List.of("d", "e"));
+        }
+
+        @Test
+        @DisplayName("Sends more elements than may be pending with the batch while batching, with a single attempt too")
+        void testSendsALargeListWithTheBatchWithASingleAttempt() throws Exception {
+            // given: a batch under its threshold
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = sendingOneByOne(rejectingPoison(transmitted))
+                    .flushThreshold(3)
+                    .maxPendingElements(3)
+                    .maxRequestElements(0)
+                    .maxConsecutiveFailures(1)
+                    .build();
+            batcher.add(List.of("a"));
+
+            // when
+            batcher.add(List.of("b", "c", "d", "e"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).containsExactly(List.of("a", "b", "c", "d", "e"));
+        }
+
+        @Test
+        @DisplayName("Sends at each flush while batching, whatever failed before with nothing left to retry")
+        void testSendsAtEachFlushWithNothingToRetry() throws Exception {
+            // given: a transport that is down, and a single attempt per element
+            var attempts = new AtomicInteger();
+            Batcher<String> batcher = sendingOneByOne(failingFirst(Integer.MAX_VALUE, attempts))
+                    .flushThreshold(2)
+                    .maxConsecutiveFailures(1)
+                    .build();
+
+            // when
+            for (String element : elements(OUTAGE_FAILURES + 1)) {
+                batcher.add(List.of(element));
+                batcher.flush();
+                batcher.awaitPendingTransmissions();
+            }
+
+            // then
+            assertThat(attempts).hasValue(OUTAGE_FAILURES + 1);
+        }
+
+        @Test
+        @DisplayName("Holds off the requests left of a batch once a hundred failed in a row")
+        void testHoldsOffTheRestOfABatchOnceDown() throws Exception {
+            // given: a transport that is down
+            var attempts = new AtomicInteger();
+            Batcher<String> batcher = sendingOneByOne(failingFirst(Integer.MAX_VALUE, attempts)).build();
+
+            // when
+            batcher.add(elements(OUTAGE_FAILURES + 10));
+            batcher.awaitPendingTransmissions();
+
+            // then: the others wait for the backoff but for the last, none of their attempts being spent
+            assertThat(attempts).hasValue(OUTAGE_FAILURES + 1);
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(OUTAGE_FAILURES + 10);
+
+            // when
+            batcher.close();
+
+            // then: each was sent a last time, whatever the backoff
+            assertThat(attempts).hasValue(OUTAGE_FAILURES + 1 + OUTAGE_FAILURES + 10);
+        }
+
+        @Test
+        @DisplayName("Sends the last request of a batch whatever failed before it, which tells a run of refused ones")
+        void testSendsTheNewestElementsOnceDown() throws Exception {
+            // given: more elements refused in a row than tell an outage
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = sendingOneByOne(rejectingPoison(transmitted)).build();
+            List<String> refused = elements(OUTAGE_FAILURES + 10).stream().map("poison "::concat).toList();
+
+            // when
+            batcher.add(Stream.concat(refused.stream(), Stream.of("a")).toList());
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).hasSize(OUTAGE_FAILURES + 1).endsWith(List.of("a"));
+
+            // when: the others are no longer held off
+            batcher.add(List.of("b"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).hasSize(OUTAGE_FAILURES + 1 + refused.size() + 1).endsWith(List.of("b"));
+        }
+
+        @Test
+        @DisplayName("Sends the requests behind those refused, however many of them are refused again in a row")
+        void testSendsTheRequestsBehindThoseRefused() throws Exception {
+            // given: twice nearly as many refused as tell an outage, one accepted in between, and a backoff starting
+            // as they are refused again
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            Batcher<String> batcher = sendingOneByOne(rejectingPoison(transmitted))
+                    .backoff(consecutiveFailures -> consecutiveFailures == 1 ? 0 : 60_000)
+                    .build();
+            List<String> refused = elements(OUTAGE_FAILURES - 1).stream().map("poison "::concat).toList();
+            batcher.add(Stream.of(refused, List.of("a"), refused).flatMap(List::stream).toList());
+            batcher.awaitPendingTransmissions();
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(2 * refused.size());
+
+            // when
+            batcher.add(List.of("b", "c"));
+            batcher.awaitPendingTransmissions();
+
+            // then
+            assertThat(transmitted).endsWith(List.of("b"), List.of("c"));
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(2 * refused.size());
+        }
+
+        @Test
+        @DisplayName("Holds off no request of more elements than may be pending, which would discard them")
+        void testSendsEveryRequestOfMoreThanMayBePending() throws Exception {
+            // given: a transport down for as many requests as elements may be pending
+            var attempts = new AtomicInteger();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = sendingOneByOne(failingFirst(OUTAGE_FAILURES, attempts))
+                    .maxPendingElements(OUTAGE_FAILURES)
+                    .listener(recordingDrops(dropped, new ArrayList<>()))
+                    .build();
+
+            // when
+            batcher.add(elements(OUTAGE_FAILURES + 2));
+            batcher.awaitPendingTransmissions();
+
+            // then: those that failed wait for their retry
+            assertThat(attempts).hasValue(OUTAGE_FAILURES + 2);
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(OUTAGE_FAILURES);
+            assertThat(dropped).isEmpty();
+        }
+
+        @Test
+        @DisplayName("Holds off the elements waiting although the one added is heavier than the maximum pending size")
+        void testHoldsOffTheElementsWaitingBeforeAHeavyOne() throws Exception {
+            // given: a transport that is down, and elements that failed once, no backoff holding them off yet
+            var attempts = new AtomicInteger();
+            var delayMillis = new AtomicLong();
+            Batcher<String> batcher = sendingOneByOne(failingFirst(Integer.MAX_VALUE, attempts))
+                    .elementSize(element -> element.equals("heavy") ? 1_001 : 1)
+                    .maxPendingBytes(1_000L)
+                    .backoff(consecutiveFailures -> delayMillis.get())
+                    .build();
+            batcher.add(elements(OUTAGE_FAILURES));
+            batcher.awaitPendingTransmissions();
+            delayMillis.set(60_000);
+
+            // when
+            batcher.add(List.of("heavy"));
+            batcher.awaitPendingTransmissions();
+
+            // then: the oldest one went, whose failure starts the backoff, and the one added, but none in between
+            assertThat(attempts).hasValue(OUTAGE_FAILURES + 2);
+            assertThat(batcher.metrics().pendingElements()).isEqualTo(OUTAGE_FAILURES);
+        }
+
+        private static List<String> elements(int count) {
+            return IntStream.range(0, count).mapToObj(Integer::toString).toList();
+        }
+
+        /**
+         * A transport failing its first requests, and accepting those after them.
+         */
+        private static Function<List<String>, CompletableFuture<TransmissionResult<String>>> failingFirst(
+                int failures, AtomicInteger attempts) {
+            return elements -> completedFuture(attempts.incrementAndGet() <= failures
+                    ? TransmissionResult.failure(null) : TransmissionResult.success());
+        }
+
+        /**
+         * Settings sending each element in a request of its own, one after the other, with a backoff outlasting the
+         * test.
+         */
+        private static BatcherBuilder<String> sendingOneByOne(
+                Function<List<String>, CompletableFuture<TransmissionResult<String>>> transport) {
+            return Batcher.<String>builder()
+                    .flushThreshold(1)
+                    .maxRequestElements(1)
+                    .maxConcurrentTransmissions(1)
+                    .backoff(consecutiveFailures -> consecutiveFailures * 60_000L)
+                    .transport(transport);
         }
 
         @Test

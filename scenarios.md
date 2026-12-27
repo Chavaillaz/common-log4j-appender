@@ -293,6 +293,15 @@ group holding them: a test added, renamed or removed changes this list too.
 - Retries the batch on the next flush when a transmission fails
 - Reports dropped elements through the listener once MaxConsecutiveFailures is exceeded
 - Holds off retrying while the backoff policy says to wait, then retries once it elapses
+- Backs off without batching once a hundred requests failed in a row, with nothing to retry
+- Sends at each flush while batching, whatever failed before with nothing left to retry
+- Sends each element held back alone with a single attempt, one failing taking no other with it
+- Sends more elements than may be pending with the batch while batching, with a single attempt too
+- Holds off the requests left of a batch once a hundred failed in a row
+- Sends the last request of a batch whatever failed before it, which tells a run of refused ones
+- Sends the requests behind those refused, however many of them are refused again in a row
+- Holds off no request of more elements than may be pending, which would discard them
+- Holds off the elements waiting although the one added is heavier than the maximum pending size
 - Ends the backoff of a failure once a transmission still in flight succeeds
 - Keeps the longest backoff when a later failure asks for a shorter one
 - Asks the backoff policy for a delay matching the consecutive failures of its elements
@@ -740,6 +749,9 @@ What an application or an implementer has to know, which the README or the Javad
   apart, a malformed document sent alone included: until the first flush after its backoff, or sooner once the batch
   is full, or the first document when not batching, unless a request still in flight is accepted before. Only the
   retry of rejected documents holds nothing back.
+- **A hundred requests rejected one after the other are taken for an outage when not batching,** whatever their
+  documents hold: those behind them wait for the backoff, but for the newest, whose request ends it once accepted.
+  Behind a burst of 500 rejected documents, one per request, the others waited for 0.8 seconds longer on average.
 - **A transmission still in flight once closed** is reported as dropped, and may be delivered all the same.
 - **A converter reusing one document for every event.** The events `a`, `b` and `c` went out as `[c, c, c]`, and a
   partial failure rejecting one of them dropped all three. A converter returns a new document for every event.
