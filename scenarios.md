@@ -404,8 +404,10 @@ group holding them: a test added, renamed or removed changes this list too.
 - Returns at once when closed again, rather than waiting again for a transmission it gave up on
 - Waits for the close in progress when closed concurrently, rather than returning before it is over
 - Logs an interrupted wait for the close in progress, as the close itself logs one
-- Reports elements a failed transmission hands back after closing drained the batch
-- Reports elements a transmission accepted in part hands back after closing drained the batch
+- Reports what a failed transmission puts back before returning, its listener still being told of it
+- Reports what a transmission accepted in part puts back before returning, its listener still being told of it
+- Reports what a failed transmission gives up on before returning, its listener still being told of it
+- Reports what a failed transmission leaves no room for before returning, its listener still being told of it
 - Reports elements submitted after being closed as dropped instead of stacking them for nobody
 - Waits for the listener still notified of a dropped element before returning from close
 - Gives up waiting for a listener stuck on a dropped element once the close timeout elapses
@@ -445,7 +447,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Reports itself retrying while rejected elements wait, up once they are accepted
 - Reports itself retrying once rejected elements sent again failed altogether, until the next success
 - Tells the listener how long an accepted transmission took
-- Reports itself backing off while a failure holds transmissions off, whatever succeeded meanwhile
+- Reports itself backing off, the elements pending again, by the time its listener is told of a failure
 - Reports its own diagnostics on Log4j2's status channel, not through an application logger
 - Takes a snapshot of what it holds right now, and of what it did so far
 - Logs the cause of every failure the transport returns, before any element is given up on
