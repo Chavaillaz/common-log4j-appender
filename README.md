@@ -622,12 +622,12 @@ largest value of its type, as its default does.
 
 `MaxPendingDocuments` and `MaxRequestDocuments` count documents, which only stands in for what actually
 matters — memory held, and bytes put on the wire — while documents are of roughly uniform size. Setting
-`MaxPendingBytes` or `MaxRequestBytes` bounds those directly instead:
+`MaxPendingBytes` or `MaxRequestBytes` bounds what is pending, or each request, by size as well:
 
 ```java
 DeliveryOptions.builder()
         .maxRequestBytes(50L * 1024 * 1024)  // Comfortably under Elasticsearch's 100MB default
-        .maxPendingBytes(64L * 1024 * 1024)  // Cap what a struggling backend can pin in memory
+        .maxPendingBytes(64L * 1024 * 1024)  // Cap what waits to be sent, requests in flight and queue aside
         .build();
 ```
 
@@ -640,7 +640,9 @@ to split it further.
 
 The requests in flight come on top of what is pending: up to `MaxConcurrentTransmissions` of them, each as big
 as the pending batch can get unless `MaxRequestDocuments` or `MaxRequestBytes` bounds it. The settings above thus
-allow 4 x 50 MiB in flight along with 64 MiB pending.
+allow 4 x 50 MiB in flight along with 64 MiB pending. The events still queued come on top of that, `MaxQueuedEvents`
+bounding them by count only: 10,000 events of 10 KiB hold another 100 MiB. All these sizes are those of the JSON: on
+the heap, a document of a few hundred bytes takes two to three times as much.
 
 ## Shutdown and failure handling
 
