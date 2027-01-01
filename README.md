@@ -271,9 +271,13 @@ advises against throwing:
 @Override
 public void close(@Nullable Duration timeout) throws IOException {
     super.close(timeout);
-    client.close();
+    client.close(); // As long as it does not wait for the requests in flight, see below
 }
 ```
+
+The requests `super.close(timeout)` gave up on may still be running, and the client must be released without waiting
+for them, or the stop outlasts its budget. `HttpClient.close()` of the JDK does wait for them, for as long as
+`TransmissionTimeout` lets them run, or for good without one: call its `shutdownNow()` instead.
 
 ### 3. Appender
 
