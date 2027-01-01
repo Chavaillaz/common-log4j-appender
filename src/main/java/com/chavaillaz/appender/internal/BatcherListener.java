@@ -16,23 +16,16 @@ import org.jspecify.annotations.Nullable;
 public interface BatcherListener<T> {
 
     /**
-     * A listener doing nothing, used as the default when none is configured. The unchecked cast is safe, no
-     * method touching an element.
+     * A listener doing nothing, used as the default when none is configured.
      *
      * @param <T> The type of element transmitted
      * @return A listener implementing every method as a no-op
      */
-    @SuppressWarnings("unchecked")
     static <T> BatcherListener<T> noop() {
-        return (BatcherListener<T>) NOOP;
+        return new BatcherListener<>() {
+            // Uses only the default no-op implementations below
+        };
     }
-
-    /**
-     * Backing instance for {@link #noop()}.
-     */
-    BatcherListener<Object> NOOP = new BatcherListener<>() {
-        // Uses only the default no-op implementations below
-    };
 
     /**
      * Called after a request was accepted, in whole, or in part for a partial failure, which calls
