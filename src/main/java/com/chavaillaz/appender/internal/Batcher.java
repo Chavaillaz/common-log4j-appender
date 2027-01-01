@@ -1518,6 +1518,10 @@ public class Batcher<T> {
      * function can be released right after. It also waits for the listener to return from the notifications of
      * elements dropped before, which run on threads of their own that the JVM exiting once closed would cut short.
      * <p>
+     * What a failed request puts back meanwhile is sent again once its backoff is over, as long as that leaves it time.
+     * The elements rejected out of a request accepted in part do not have the close wait for another try, and only go
+     * along with such a retry.
+     * <p>
      * What is left once that wait is over, put back or given up on by a failing final transmission, held by one not
      * completed in time, or by a thread still waiting to transmit it, is reported through
      * {@link BatcherListener#onDropped(List, String)} before this returns, giving a dead-letter sink a last chance
@@ -1528,8 +1532,8 @@ public class Batcher<T> {
      * waiting again for the transmissions it gave up on.
      *
      * @param timeout The maximum time to wait for pending transmissions and notifications to complete, or
-     *                {@code null} to wait indefinitely, which is only safe for a transport always completing
-     *                its future and a listener always returning
+     *                {@code null} to wait indefinitely, sending nothing again, which is only safe for a
+     *                transport always completing its future and a listener always returning
      */
     public void close(@Nullable Duration timeout) {
         if (closed.getAndSet(true)) {
@@ -1555,9 +1559,16 @@ public class Batcher<T> {
             closeDeadlineNanos = System.nanoTime() + MILLISECONDS.toNanos(Durations.toMillisWithinYear(timeout));
         }
         try {
-            // Forced, this last attempt going out whatever the backoff, or the delay of what is set aside
-            flush(true);
-            if (!awaitPendingTransmissions(nanosUntilCloseDeadline())) {
+            long failuresBefore;
+            boolean completed;
+            do {
+                failuresBefore = failedTransmissions.sum();
+                // Forced, whatever the backoff the first time, and the delay of what is set aside every time
+                flush(true);
+                completed = awaitPendingTransmissions(nanosUntilCloseDeadline());
+                // Only after a failure: what no thread could be started for would be tried over and over
+            } while (completed && failedTransmissions.sum() > failuresBefore && awaitRetry());
+            if (!completed) {
                 log.warn("Gave up waiting for pending transmissions to complete after {}", timeout);
             }
         } catch (InterruptedException e) {
@@ -1574,6 +1585,32 @@ public class Batcher<T> {
             notifier.awaitDropNotifications(nanosUntilCloseDeadline());
             reportRemainingAsDropped();
         }
+    }
+
+    /**
+     * Waits for the end of the backoff in effect, for a close to send again what a failure put back. What is set aside
+     * is not worth a wait, the transport having refused it for what it holds.
+     *
+     * @return {@code false}, without waiting, if nothing was put back, if no backoff paces the retries, or if the one
+     *         in effect outlasts the time left to close, always so without a deadline
+     */
+    private boolean awaitRetry() throws InterruptedException {
+        long delayNanos;
+        lock.lock();
+        try {
+            if (pending.isEmpty() || backoff == BackoffPolicy.NO_DELAY) {
+                return false;
+            }
+            long notBefore = retryNotBeforeNanos;
+            delayNanos = notBefore == NO_BACKOFF ? 0 : Math.max(0, notBefore - System.nanoTime());
+        } finally {
+            lock.unlock();
+        }
+        if (delayNanos >= nanosUntilCloseDeadline()) {
+            return false;
+        }
+        NANOSECONDS.sleep(delayNanos);
+        return true;
     }
 
     /**
