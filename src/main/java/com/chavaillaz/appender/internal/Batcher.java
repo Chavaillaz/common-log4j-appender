@@ -37,6 +37,7 @@ import org.jspecify.annotations.Nullable;
 
 import com.chavaillaz.appender.DeliveryHealth;
 import com.chavaillaz.appender.TransmissionResult;
+import com.chavaillaz.appender.internal.Chunk.Entry;
 
 /**
  * Generic accumulate, batch, transmit and retry engine, knowing nothing of Log4j2 nor of the shape of an
@@ -72,12 +73,11 @@ import com.chavaillaz.appender.TransmissionResult;
  * bigger than {@code maxRequestElements}, or {@code maxRequestBytes}, is split into chunks transmitted and retried
  * independently.
  * <p>
- * The pending batch, with the failure streaks of its elements and the trims bounding it, is a
- * {@link PendingBatch}, and what is set aside is held by {@link RejectedElements}, both guarded by a lock: this
- * class decides when they are due, dispatches their transmissions, each a {@link Transmission}, and handles their
- * results and the close. The listener is notified through a {@link ListenerNotifier}, so that none of its calls can
- * throw into the engine, and the drops {@link #add(List)} causes are reported off its thread, up to a bound past
- * which a slow listener holds it up.
+ * The pending batch and what is set aside are an {@link ElementQueue} each, which holds every element with its size
+ * and its failure streak, both guarded by a lock: this class decides when they are due, dispatches their
+ * transmissions, each a {@link Transmission}, and handles their results and the close. The listener is notified
+ * through a {@link ListenerNotifier}, so that none of its calls can throw into the engine, and the drops
+ * {@link #add(List)} causes are reported off its thread, up to a bound past which a slow listener holds it up.
  * <p>
  * Instances are created through {@link #builder()}, every setting but the transport function having a usable
  * default.
@@ -183,13 +183,13 @@ public class Batcher<T> {
      * The elements to be sent with the next transmission, swapped for an empty batch once due. Guarded by
      * {@link #lock}.
      */
-    private PendingBatch<T> pending;
+    private ElementQueue<T> pending;
 
     /**
      * The elements the transport rejected while it accepted others of the same request, until a flush sends them
      * again. Guarded by {@link #lock}.
      */
-    private final RejectedElements<T> setAside;
+    private final ElementQueue<T> setAside = new ElementQueue<>(0);
 
     /**
      * Whether the pending batch is due however few elements it holds: a flush found no transmission permit free for
@@ -362,8 +362,7 @@ public class Batcher<T> {
         this.elementNoun = builder.elementNoun;
         Function<List<T>, CompletableFuture<TransmissionResult<T>>> transport =
                 Objects.requireNonNull(builder.transport, "transport must not be null");
-        this.pending = newPendingBatch();
-        this.setAside = new RejectedElements<>(this::sizeOf);
+        this.pending = newPending();
         this.transmissionPermits = new Semaphore(builder.maxConcurrentTransmissions);
         ThreadFactory transmissionThreads = ThreadFactories.withContextClassLoader(builder.transmissionThreadFactory != null
                 ? builder.transmissionThreadFactory
@@ -402,9 +401,9 @@ public class Batcher<T> {
      *
      * @return The new batch
      */
-    private PendingBatch<T> newPendingBatch() {
+    private ElementQueue<T> newPending() {
         int capacity = flushThreshold > 0 ? Math.min(flushThreshold, MAX_INITIAL_BATCH_CAPACITY) : 16;
-        return new PendingBatch<>(elementSize != null ? this::sizeOf : null, capacity);
+        return new ElementQueue<>(capacity);
     }
 
     /**
@@ -436,7 +435,7 @@ public class Batcher<T> {
                 boolean pastLimit = isPastLimit();
                 boolean heldBack = !pending.isEmpty();
                 long bytesBefore = pending.bytes();
-                pending.append(elements);
+                pending.append(elements.stream().map(element -> new Entry<>(element, sizeOf(element), 0, 0)).toList());
                 log.trace("Stacking batch {}/{}", pending.size(), flushThreshold);
                 fitting = elements.size() <= maxPendingElements
                         && (maxPendingBytes <= 0 || pending.bytes() - bytesBefore <= maxPendingBytes);
@@ -546,9 +545,12 @@ public class Batcher<T> {
      * @return The elements discarded, yet to be reported, or {@code null} if none were
      */
     private @Nullable Chunk<T> trimToCount() {
-        List<T> discarded = concat(setAside.trimToCount(Math.max(0, maxPendingElements) - pending.size()),
-                pending.trimToCount(maxPendingElements));
-        return discarded != null ? discard(discarded, "maximum pending " + elementNoun + "s exceeded") : null;
+        if (pending.size() + setAside.size() <= maxPendingElements) {
+            return null;
+        }
+        return discard("maximum pending " + elementNoun + "s exceeded", List.of(
+                setAside.trim(Math.max(0, maxPendingElements) - pending.size(), Long.MAX_VALUE),
+                pending.trim(maxPendingElements, Long.MAX_VALUE)));
     }
 
     /**
@@ -561,45 +563,30 @@ public class Batcher<T> {
      * @return The elements discarded, yet to be reported, or {@code null} if none were
      */
     private @Nullable Chunk<T> trimToBytes() {
-        if (maxPendingBytes <= 0) {
+        if (maxPendingBytes <= 0 || pending.bytes() + setAside.bytes() <= maxPendingBytes) {
             return null;
         }
-        List<T> heavier = concat(setAside.discardHeavierThan(maxPendingBytes),
-                pending.discardHeavierThan(maxPendingBytes));
-        List<T> oldest = concat(setAside.trimToBytes(maxPendingBytes - pending.bytes()),
-                pending.trimToBytes(maxPendingBytes));
-        List<T> discarded = concat(heavier, oldest);
-        return discarded != null ? discard(discarded, "maximum pending bytes exceeded") : null;
+        return discard("maximum pending bytes exceeded", List.of(
+                setAside.discardHeavierThan(maxPendingBytes), pending.discardHeavierThan(maxPendingBytes),
+                setAside.trim(Integer.MAX_VALUE, maxPendingBytes - pending.bytes()),
+                pending.trim(Integer.MAX_VALUE, maxPendingBytes)));
     }
 
     /**
-     * Joins what two trims discarded, so that it is reported at once.
-     *
-     * @param first  The elements the first one discarded, or {@code null} if none were
-     * @param second The elements the second one discarded, or {@code null} if none were
-     * @param <T>    The type of element
-     * @return Both in order, as an unmodifiable list, or {@code null} if none were
-     */
-    private static <T> @Nullable List<T> concat(@Nullable List<T> first, @Nullable List<T> second) {
-        if (first == null || second == null) {
-            return first != null ? first : second;
-        }
-        List<T> all = new ArrayList<>(first);
-        all.addAll(second);
-        return Collections.unmodifiableList(all);
-    }
-
-    /**
-     * Registers discarded elements, for {@link #report(Chunk, BiConsumer)} to report once the lock is released.
+     * Registers discarded elements, joined so that {@link #report(Chunk, BiConsumer)} reports them at once, after the
+     * lock is released.
      * <p>
      * Must be called while holding {@link #lock}.
      *
-     * @param elements The elements discarded
-     * @param reason   A short, human-readable explanation of why they were discarded
-     * @return The elements to report
+     * @param reason A short, human-readable explanation of why they were discarded
+     * @param parts  The elements discarded, in order, by each of the trims
+     * @return The elements to report, or {@code null} if there are none
      */
-    private Chunk<T> discard(List<T> elements, String reason) {
-        Chunk<T> discarded = new Chunk<>(elements, List.of());
+    private @Nullable Chunk<T> discard(String reason, List<Chunk<T>> parts) {
+        Chunk<T> discarded = new Chunk<>(parts.stream().flatMap(part -> part.entries().stream()).toList());
+        if (discarded.size() == 0) {
+            return null;
+        }
         unreported.put(discarded, reason);
         return discarded;
     }
@@ -708,8 +695,7 @@ public class Batcher<T> {
             for (Chunk<T> chunk : outstanding) {
                 if (!chunk.isDispatched()) {
                     pendingElements += chunk.size();
-                    // Under the lock as every other measurement, which is code of the application
-                    pendingSize += chunk.elements().stream().mapToLong(this::sizeOf).sum();
+                    pendingSize += chunk.bytes();
                 }
             }
         } finally {
@@ -816,7 +802,7 @@ public class Batcher<T> {
             if (request != null && !sent) {
                 outstanding.remove(request);
                 if (request.isApart()) {
-                    setAside.prepend(request, lastFlushNanos);
+                    setAside.prepend(request);
                 } else {
                     pending.prepend(request);
                 }
@@ -841,11 +827,11 @@ public class Batcher<T> {
         if (!isDue()) {
             return null;
         }
-        Chunk<T> request = pending.takeRequest(maxElements, maxRequestBytes);
+        Chunk<T> request = pending.take(entry -> true, maxElements, maxRequestBytes);
         // The rest of a batch that was due is due as well, however small
         flushDue = !pending.isEmpty();
         if (!flushDue) {
-            pending = newPendingBatch();
+            pending = newPending();
         }
         return request;
     }
@@ -860,10 +846,7 @@ public class Batcher<T> {
      * @return The chunk to send, or {@code null} if none is due
      */
     private @Nullable Chunk<T> nextRejected(int maxElements) {
-        if (setAside.isEmpty()) {
-            return null;
-        }
-        Chunk<T> request = setAside.takeDue(lastFlushNanos, maxElements, maxRequestBytes);
+        Chunk<T> request = setAside.take(entry -> entry.isDue(lastFlushNanos), maxElements, maxRequestBytes);
         return request.size() > 0 ? request.apart() : null;
     }
 
@@ -1014,10 +997,10 @@ public class Batcher<T> {
      * Takes the whole pending batch out for a calling thread to wait for the permits it needs, rather than one request
      * once it has a permit (see {@link #nextPending(int)}): with a threshold of one, for more elements at once than the
      * pending limits hold, and when closing. It leaves an empty batch for the next to accumulate into, and splits this
-     * one into the requests it makes, within the request limits (see {@link PendingBatch#split(int, long)}). Each is
-     * registered in {@link #outstanding} before the lock is released: a close then reports those the thread
-     * dispatching them still waits to transmit, on its own thread and before it returns, where that thread would
-     * report them once it stops waiting, possibly after the close returned.
+     * one into the requests it makes, within the request limits. Each is registered in {@link #outstanding} before the
+     * lock is released: a close then reports those the thread dispatching them still waits to transmit, on its own
+     * thread and before it returns, where that thread would report them once it stops waiting, possibly after the close
+     * returned.
      * <p>
      * Must be called while holding {@link #lock}.
      *
@@ -1026,11 +1009,13 @@ public class Batcher<T> {
      * @return The chunks to dispatch, in order
      */
     private List<Chunk<T>> takeDue(boolean heldBack) {
-        PendingBatch<T> due = pending;
-        pending = newPendingBatch();
         flushDue = false;
         boolean alone = heldBack && !batching && maxConsecutiveFailures == 1;
-        List<Chunk<T>> chunks = due.split(alone ? 1 : maxRequestElements, maxRequestBytes);
+        List<Chunk<T>> chunks = new ArrayList<>();
+        while (!pending.isEmpty()) {
+            chunks.add(pending.take(entry -> true, alone ? 1 : maxRequestElements, maxRequestBytes));
+        }
+        pending = newPending();
         outstanding.addAll(chunks);
         return chunks;
     }
@@ -1046,9 +1031,13 @@ public class Batcher<T> {
      * @return The chunks to dispatch, in order
      */
     private List<Chunk<T>> takeRejected(boolean all) {
-        PendingBatch<T> due = newPendingBatch();
-        due.prepend(all ? setAside.takeAll() : setAside.takeDue(System.nanoTime()));
-        List<Chunk<T>> chunks = due.split(maxRequestElements, maxRequestBytes).stream().map(Chunk::apart).toList();
+        long now = System.nanoTime();
+        ElementQueue<T> due = new ElementQueue<>(0);
+        due.append(setAside.take(entry -> all || entry.isDue(now), 0, 0).entries());
+        List<Chunk<T>> chunks = new ArrayList<>();
+        while (!due.isEmpty()) {
+            chunks.add(due.take(entry -> true, maxRequestElements, maxRequestBytes).apart());
+        }
         outstanding.addAll(chunks);
         return chunks;
     }
@@ -1070,7 +1059,7 @@ public class Batcher<T> {
             return Math.clamp(elementSize.applyAsLong(element), 0, MAX_ELEMENT_BYTES);
         } catch (Throwable e) {
             // Throwable: measuring a self-referencing element overflows the stack, which would escape add()
-            // between appending the elements and accounting for them
+            // before any of the elements given is accumulated
             log.warn("Unhandled exception thrown while measuring a {}, counting it as empty", elementNoun, e);
             return 0;
         }
@@ -1119,7 +1108,7 @@ public class Batcher<T> {
                 return;
             }
             if (chunk.isApart()) {
-                setAside.prepend(chunk, System.nanoTime());
+                setAside.prepend(chunk);
             } else {
                 pending.prepend(chunk);
             }
@@ -1320,14 +1309,14 @@ public class Batcher<T> {
             case TransmissionResult.Failure<T> failure ->
                     onTransmissionFailure(chunk, chunk, failure.cause(), durationMillis);
             case TransmissionResult.PartialFailure<T> partial -> {
-                Chunk.Partition<T> partition = chunk.partition(partial.rejected());
-                Chunk<T> rejected = partition.rejected();
-                if (partition.foreign() > 0) {
+                Chunk.Rejection<T> rejection = chunk.rejection(partial.rejected());
+                Chunk<T> rejected = rejection.rejected();
+                if (rejection.foreign() > 0) {
                     // A transport breaking the contract, reporting equal copies rather than the elements it was
                     // given for instance, which would otherwise be injected into the batch
                     log.warn("Transport reported {} rejected {}(s) the batch of {} does not hold, ignoring them "
                                     + "(they must be the very instances it was given)",
-                            partition.foreign(), elementNoun, chunk.size());
+                            rejection.foreign(), elementNoun, chunk.size());
                 }
                 if (rejected.size() == 0) {
                     onTransmissionSuccess(chunk, durationMillis);
@@ -1455,12 +1444,11 @@ public class Batcher<T> {
                 lastAttemptFailed = true;
             }
             recordFailure(rejected);
-            if (!outcome.givenUp().isEmpty()) {
-                givenUp = discard(outcome.givenUp(), "maximum consecutive transmission failures exceeded");
-            }
+            givenUp = discard("maximum consecutive transmission failures exceeded", List.of(outcome.givenUp()));
             if (retried.size() > 0) {
                 if (retried.isApart()) {
-                    setAside.append(retried, System.nanoTime() + MILLISECONDS.toNanos(delayMillis));
+                    long notBefore = System.nanoTime() + MILLISECONDS.toNanos(delayMillis);
+                    setAside.append(retried.entries().stream().map(entry -> entry.heldUntil(notBefore)).toList());
                 } else {
                     pending.prepend(retried);
                     applyBackoff(delayMillis);
@@ -1678,7 +1666,7 @@ public class Batcher<T> {
             discarded = new LinkedHashMap<>(unreported);
             unreported.clear();
             pending.prepend(setAside.takeAll());
-            remaining = pending.drain();
+            remaining = pending.takeAll().elements();
             taken = new ArrayList<>(outstanding);
             outstanding.clear();
         } finally {

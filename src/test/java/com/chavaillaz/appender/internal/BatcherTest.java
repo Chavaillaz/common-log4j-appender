@@ -2085,7 +2085,7 @@ class BatcherTest {
         }
 
         @Test
-        @DisplayName("Measures each element once for the request taking it, and the one it is cut before once more")
+        @DisplayName("Measures each element once, as it comes in")
         void testRequestMeasuresItsElementsOnce() throws Exception {
             // given: elements measured at 10 bytes each and a 25 byte request limit, so chunks hold two of them
             var measured = new CopyOnWriteArrayList<String>();
@@ -2109,9 +2109,9 @@ class BatcherTest {
             batcher.add(List.of("a", "b", "c", "d", "e"));
             batcher.awaitPendingTransmissions();
 
-            // then: measured on the way in, then for its request, the last one going out alone whatever it weighs
+            // then: for the requests taking them too, which only sum up what was measured
             assertThat(attempts).containsExactly(List.of("a", "b"), List.of("c", "d"), List.of("e"));
-            assertThat(measured).containsExactly("a", "b", "c", "d", "e", "a", "b", "c", "c", "d", "e");
+            assertThat(measured).containsExactly("a", "b", "c", "d", "e");
         }
 
         @Test
