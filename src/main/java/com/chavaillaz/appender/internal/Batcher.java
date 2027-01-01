@@ -6,9 +6,8 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -278,10 +277,10 @@ public class Batcher<T> {
      * flight. Whoever removes one first handles its elements: the result of its transmission, the dispatch that
      * could not start it, which puts it back, or the close, which reports it, the result of its transmission
      * being ignored after that. A chunk is registered as its batch is taken out, and removed as its elements are put
-     * back or discarded, so that a close never finds elements held by a thread yet to hand them over. Guarded by
-     * {@link #lock}.
+     * back or discarded, so that a close never finds elements held by a thread yet to hand them over. Kept in
+     * the order they were registered in, for the close to report the oldest first. Guarded by {@link #lock}.
      */
-    private final Set<Chunk<T>> outstanding = new HashSet<>();
+    private final Set<Chunk<T>> outstanding = new LinkedHashSet<>();
 
     /**
      * The elements discarded and not reported yet, each chunk with the reason. Whoever removes one first reports it:
@@ -1699,11 +1698,9 @@ public class Batcher<T> {
      * thread still waits to transmit, never attempted, rather than leaving them to that thread, and those of the
      * transmissions still in flight, rather than losing them along with a transport that never answers.
      *
-     * @param taken The chunks, in any order
+     * @param taken The chunks, oldest first
      */
     private void reportOutstandingAsDropped(List<Chunk<T>> taken) {
-        // Oldest first, the registry keeping no order
-        taken.sort(Comparator.comparingLong(Chunk::sequence));
         List<T> unsent = new ArrayList<>();
         List<T> inFlight = new ArrayList<>();
         for (Chunk<T> chunk : taken) {
