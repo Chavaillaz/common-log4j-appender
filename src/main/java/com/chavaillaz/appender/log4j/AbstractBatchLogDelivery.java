@@ -379,7 +379,8 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      * one included, and for the listener still being notified of documents dropped before. The documents of a
      * transmission that fails meanwhile are sent again once {@link DeliveryOptions#retryBackoff()} allows it.
      * <p>
-     * A subclass overriding it calls it first, and releases the resources of {@link #sendBulk(List)} once it returns.
+     * A subclass overriding it calls it first, then releases the resources of {@link #sendBulk(List)}, without
+     * waiting for the transmissions given up on, which may still be running.
      * <p>
      * What is still pending once that wait is over, the documents of a transmission still in flight included,
      * is reported through {@link LogDeliveryListener#onDocumentsDropped(List, String)}, giving a dead-letter sink
