@@ -121,10 +121,9 @@ public final class BatcherBuilder<T> {
      * Unset by default, measuring costing something for every element: set it along with one of them, and
      * leave it {@code null} otherwise.
      * <p>
-     * Expected to be cheap and free of side effects, being called for every element on the way in, and
-     * again when a batch is split, trimmed or put back. A negative result counts as zero, and so does one
-     * throwing, which is logged, so that a faulty measurement only makes the limits less accurate. A result
-     * past 2 GiB counts as 2 GiB, more than any request carries.
+     * Expected to be cheap and free of side effects, being called once for every element, on the way in. A
+     * negative result counts as zero, and so does one throwing, which is logged, so that a faulty measurement only
+     * makes the limits less accurate. A result past 2 GiB counts as 2 GiB, more than any request carries.
      *
      * @param elementSize The measurement function, or {@code null} not to measure any element
      * @return This builder

@@ -283,8 +283,8 @@ group holding them: a test added, renamed or removed changes this list too.
 
 #### Batching engine
 
-`BatcherTest`, `BatcherFuzzTest`, `PendingBatchTest`, `RejectedElementsTest`, `ChunkTest`, `BoundedTrimTest`,
-`TransmissionTimeoutsTest`, `BackoffPolicyTest`, `DurationsTest`, `ThreadFactoriesTest`
+`BatcherTest`, `BatcherFuzzTest`, `ElementQueueTest`, `ChunkTest`, `TransmissionTimeoutsTest`, `BackoffPolicyTest`,
+`DurationsTest`, `ThreadFactoriesTest`
 
 **Construction**
 
@@ -378,7 +378,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Fills a chunk up to the maximum request size exactly, cutting only past it
 - Sends an element larger than the maximum request size on its own rather than never at all
 - Sends elements measured at the largest size apart rather than adding them up past overflow
-- Measures each element once for the request taking it, and the one it is cut before once more
+- Measures each element once, as it comes in
 - Sends a batch weighing the maximum pending size exactly, as it sends one past it
 - Discards the oldest elements once the pending batch weighs more than allowed while held off
 - Discards the oldest elements a failed request puts back past the maximum pending size
@@ -480,30 +480,17 @@ group holding them: a test added, renamed or removed changes this list too.
 - Logs the cause of the last failure along with the elements it gives up on
 - Logs the elements discarded past a pending limit as an error once a minute, and as warnings meanwhile
 
-**Pending batch**
+**Waiting elements**
 
 - Puts what failed before every newer element, with the streaks of its elements
-- Keeps the streaks of the elements behind a chunk whose runs leave out its last elements
-- Forgets the streaks of the elements a trim discards
-- Splits within the request limits, each chunk carrying the streaks of its own elements
-- Takes one request at a time, the elements it leaves keeping their size and their streaks
-- Hands each chunk over as an unmodifiable list of its own
-- Discards the oldest elements until the batch fits within the size given
-- Discards the elements heavier than the size given wherever they are, the others keeping their streaks
-- Never counts a negative size once an element weighs more leaving than it did coming in
-- Tracks no size and never trims by size without a measurement
-- Takes every element out for good when drained
-- Slices runs past their end as elements that never failed
-- Reads no streak for an element past the last run
-
-**Rejected elements**
-
-- Hands over the elements whose delay is over, with their streaks, keeping the others
-- Hands over every element, whatever is left of its delay, when asked for all of them
-- Puts elements taken out but never sent back in front of the others, with their streaks
-- Discards the elements set aside first in excess of a count, all of them below zero
-- Discards the elements set aside first until the others fit within a size, all of them below zero
+- Takes one request at a time within its limits, the elements it leaves keeping their size
+- Takes an element heavier than the limit alone
+- Hands over the elements whose delay is over, keeping the others in their order
+- Discards the oldest elements in excess of a count, all of them below zero
+- Discards the oldest elements until the others fit within a size, all of them below zero
 - Never trims by size elements that weigh nothing, however little room is left
+- Discards the elements heavier than the size given wherever they are, the others keeping their streaks
+- Hands each request over as an unmodifiable list
 
 **Requests and their failure streaks**
 
@@ -517,18 +504,6 @@ group holding them: a test added, renamed or removed changes this list too.
 - Gives up on the elements reaching the maximum number of consecutive failures
 - Never gives up on an element while the maximum is not positive
 - Reports no streak once every element is given up on
-
-**Trimming to a cap**
-
-- Keeps everything and discards nothing when under the cap
-- Keeps everything and discards nothing when exactly at the cap
-- Discards the single oldest element when one over the cap
-- Discards every oldest element in excess, keeping the most recently added ones
-- Discards everything when the cap is zero
-- Treats a negative cap the same as zero, discarding everything, instead of throwing
-- Does not discard anything, or throw, for an empty queue
-- Does not throw when the cap is larger than the queue itself
-- Hands back the discarded elements as an unmodifiable list
 
 **Retry backoff**
 
