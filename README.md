@@ -693,7 +693,9 @@ the heap, a document of a few hundred bytes takes two to three times as much.
   discards. Each of these messages is logged once a minute at most, with how many times it came since, unless you
   give the appender an `ErrorHandler` of your own (`setHandler(...)`, before it starts), which receives them all.
   Every failed attempt is logged there as a warning with its cause, whether returned or thrown, and documents given
-  up on as an error, so an outage shows from its first failure rather than once documents start being discarded. The
+  up on as an error, so an outage shows from its first failure rather than once documents start being discarded. Those
+  discarded past `MaxPendingDocuments` or `MaxPendingBytes` are logged as an error once a minute at most, and as
+  warnings in between. The
   status logger prints its errors on the console, and its warnings too with `status="WARN"` on the root
   `<Configuration>` element or with `-Dlog4j2.debug`, unless your code registers a `StatusListener` on it
   (`StatusLogger.getLogger().registerListener(...)`), which then receives them.

@@ -478,6 +478,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Counts as pending the elements of the requests waiting for a transmission to end
 - Logs the cause of every failure the transport returns, before any element is given up on
 - Logs the cause of the last failure along with the elements it gives up on
+- Logs the elements discarded past a pending limit as an error once a minute, and as warnings meanwhile
 
 **Pending batch**
 
