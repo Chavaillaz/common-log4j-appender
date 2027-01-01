@@ -608,7 +608,7 @@ name, durations in milliseconds, along with `Converter`, the class name of the c
 | `MaxQueuedEvents` | Maximum logging events queued awaiting conversion and batching by the background thread; the oldest is discarded past that to make room for a new one. Defaults to `10'000`. |
 | `RetryBackoff` | Base delay before retrying a failed transmission, doubling per consecutive failure with full jitter, and holding off newly accumulated documents too while in effect, except after a request accepted in part, whose rejected documents alone wait for it. With a `FlushThreshold` and a `MaxConsecutiveFailures` of `1`, where nothing is retried, it holds them off once a hundred requests failed in a row. Defaults to `1s`; `0` disables it, retrying with the next flush, or with the next log when each is sent individually. |
 | `MaxRetryBackoff` | Cap the delay above never grows past, lower for a full batch (see step 5 above). Defaults to `30s`. |
-| `CloseTimeout` | Maximum time the delivery waits, while closing, for in-flight transmissions to complete before giving up and reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, and always for `LogManager.shutdown()`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `0`, unlike for `TransmissionTimeout`, does not wait at all, nearly everything pending being reported as dropped, and `null`, which an attribute cannot express, waits indefinitely. |
+| `CloseTimeout` | Maximum time the delivery takes, while closing, to complete the transmissions in flight, and to send again those that fail, before reporting what's still pending as dropped. Bounds how long an unresponsive downstream system can hold up shutdown. While Log4j2's `shutdownTimeout` is left at `0`, and always for `LogManager.shutdown()`, also the budget of the whole appender stop, already-accepted events included, to keep under the time the platform waits before killing the process (see [Shutdown](#shutdown-and-failure-handling)). Defaults to `5s`; `0`, unlike for `TransmissionTimeout`, does not wait at all, nearly everything pending being reported as dropped, and `null`, which an attribute cannot express, waits indefinitely. |
 
 `Application`, `Host` and `Environment` come from `LogConfiguration` itself; everything else is a component
 of the `DeliveryOptions` it returns, all with usable defaults.
@@ -656,12 +656,16 @@ the heap, a document of a few hundred bytes takes two to three times as much.
   first request of a client outlasts. A `shutdownTimeout` of exactly `50` can't be told apart from it, so set
   another value, `49` for instance, to really stop within 50 ms. The delivery is closed within
   what the accepted logs left of it, so a downstream system that accepts a connection and then never
-  answers can't hold up the JVM past that budget. Anything still pending once it is spent — events still
-  queued or waiting to be reported, a batch still waiting for a transmission slot, a failing final
-  transmission's documents, or documents a stuck transmission never gave back — is reported through
+  answers can't hold up the JVM past that budget. Meanwhile, the documents of a request that fails are sent
+  again once the delay of `RetryBackoff` is over, if it ends within the budget, so a stop during an outage can
+  take all of it. Nothing is sent again with a `RetryBackoff` of `0`, or without a budget (a `CloseTimeout` of
+  `null`), and documents rejected by a request accepted in part do not have the stop wait for another try.
+  Anything still pending once the delivery stops waiting — events still queued or waiting to be reported, a
+  batch still waiting for a transmission slot, a failing final transmission's documents, or documents a stuck
+  transmission never gave back — is reported through
   `onDocumentsDropped` before the stop returns, rather than discarded along with the appender, so a dead-letter
   sink still gets its last chance at them. A transmission answering after that
-  may still deliver its documents, which a dead-letter sink then holds as well. That report comes once the
+  may still deliver its documents, which a dead-letter sink then holds as well. That report can come once the
   budget is spent, so keep the budget under the time the platform lets a stopping process run before killing
   it, less what the application does before Log4j2 stops: `docker stop` kills after 10 seconds, Kubernetes
   after 30 by default, and the default `CloseTimeout` of 5 seconds stays under both. Log4j2 stops its

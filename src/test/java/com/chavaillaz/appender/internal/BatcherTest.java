@@ -3619,6 +3619,81 @@ class BatcherTest {
             assertThat(batcher.metrics().transmittedElements()).isEqualTo(1);
         }
 
+        @Test
+        @DisplayName("Sends again what its last transmission failed to, once the backoff is over")
+        void testCloseRetriesWithinItsTimeout() {
+            // given: a transport failing once, and a backoff far shorter than the time left to close
+            var attempts = new AtomicInteger();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(10)
+                    .backoff(consecutiveFailures -> 50)
+                    .transport(elements -> completedFuture(
+                            attempts.incrementAndGet() > 1 ? TransmissionResult.success() : TransmissionResult.failure(null)))
+                    .listener(recordingDrops(dropped, new ArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "b"));
+
+            // when
+            batcher.close(Duration.ofSeconds(30));
+
+            // then
+            assertThat(dropped).isEmpty();
+            assertThat(attempts).hasValue(2);
+            assertThat(batcher.metrics().transmittedElements()).isEqualTo(2);
+        }
+
+        @Test
+        @DisplayName("Reports at once what a backoff outlasting the time left to close holds off")
+        void testCloseDoesNotWaitForABackoffOutlastingIt() {
+            // given
+            var attempts = new AtomicInteger();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(10)
+                    .backoff(consecutiveFailures -> 3_600_000)
+                    .transport(elements -> {
+                        attempts.incrementAndGet();
+                        return completedFuture(TransmissionResult.failure(null));
+                    })
+                    .listener(recordingDrops(dropped, new ArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "b"));
+
+            // when
+            long start = System.nanoTime();
+            batcher.close(Duration.ofSeconds(30));
+            Duration elapsed = Duration.ofNanos(System.nanoTime() - start);
+
+            // then
+            assertThat(elapsed).isLessThan(Duration.ofSeconds(10));
+            assertThat(dropped).containsExactly("a", "b");
+            assertThat(attempts).hasValue(1);
+        }
+
+        @Test
+        @DisplayName("Does not wait to send rejected elements again when closing, however much time is left")
+        void testCloseDoesNotWaitToRetryRejectedElements() {
+            // given: a transport always rejecting "poison", and no limit of consecutive failures
+            var transmitted = new CopyOnWriteArrayList<List<String>>();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(10)
+                    .maxConsecutiveFailures(0)
+                    .backoff(consecutiveFailures -> 50)
+                    .transport(rejectingPoison(transmitted))
+                    .listener(recordingDrops(dropped, new ArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "poison"));
+
+            // when
+            batcher.close(Duration.ofSeconds(10));
+
+            // then
+            assertThat(transmitted).containsExactly(List.of("a", "poison"));
+            assertThat(dropped).containsExactly("poison");
+        }
+
         /**
          * A batcher sending every element on its own to a transport that never answers, reporting the elements it
          * drops to the given list.
@@ -3867,6 +3942,32 @@ class BatcherTest {
 
             // then
             assertThat(transmitted).containsExactly(List.of("a", "b", "c"));
+        }
+
+        @Test
+        @DisplayName("Reports the elements no thread could be started for when closing, rather than trying over and over")
+        void testCloseDoesNotRetryWhatNoThreadCouldBeStartedFor() {
+            // given: a policy pacing the retries of what fails, which nothing does
+            var started = new AtomicInteger();
+            var dropped = new CopyOnWriteArrayList<String>();
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(10)
+                    .backoff(consecutiveFailures -> 50)
+                    .transmissionThreadFactory(task -> {
+                        started.incrementAndGet();
+                        throw new InternalError("Unable to start a thread");
+                    })
+                    .transport(elements -> completedFuture(TransmissionResult.success()))
+                    .listener(recordingDrops(dropped, new ArrayList<>()))
+                    .build();
+            batcher.add(List.of("a", "b"));
+
+            // when
+            batcher.close(Duration.ofSeconds(1));
+
+            // then
+            assertThat(started).hasValue(1);
+            assertThat(dropped).containsExactly("a", "b");
         }
 
         @Test

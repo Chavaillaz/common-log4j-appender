@@ -433,6 +433,9 @@ group holding them: a test added, renamed or removed changes this list too.
 - Waits for the listener still notified of a dropped element before returning from close
 - Gives up waiting for a listener stuck on a dropped element once the close timeout elapses
 - Ignores an active backoff while closing, that transmission being the last chance to send at all
+- Sends again what its last transmission failed to, once the backoff is over
+- Reports at once what a backoff outlasting the time left to close holds off
+- Does not wait to send rejected elements again when closing, however much time is left
 
 **Faulty collaborators**
 
@@ -442,6 +445,7 @@ group holding them: a test added, renamed or removed changes this list too.
 - Retries a chunk whose transport threw an Error instead of leaking its transmission permit
 - Retries a chunk whose thread failed to start with an Error instead of leaking its permit
 - Keeps the elements in front of the batch when no thread could be started for them, rather than trying over and over
+- Reports the elements no thread could be started for when closing, rather than trying over and over
 - Keeps rejected elements set aside when no thread could be started to send them again
 - Notifies a discard on the calling thread when its own thread failed to start with an Error
 - Still requeues a failed chunk when the listener notified of that failure throws an Error
