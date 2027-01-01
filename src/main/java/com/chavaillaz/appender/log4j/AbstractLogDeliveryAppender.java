@@ -494,13 +494,14 @@ public abstract class AbstractLogDeliveryAppender<C extends LogConfiguration> ex
     /**
      * Whether the converter reads the location of the caller ({@link LogEvent#getSource()}), which Log4j2 then
      * finds when the event is logged, by walking the stack, if the logger includes it (a synchronous one does by
-     * default). An event is otherwise snapshotted without it. Defaults to {@code false}.
+     * default). An event is otherwise snapshotted without it. Defaults to what the converter the {@code Converter}
+     * attribute names says (see {@link LogConverter#requiresLocation()}), and to {@code false} without one.
      *
      * @return {@code true} for a converter reading the location of the caller
      */
     @Override
     public boolean requiresLocation() {
-        return false;
+        return namedConverter != null && namedConverter.requiresLocation();
     }
 
     /**

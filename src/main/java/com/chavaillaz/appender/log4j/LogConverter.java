@@ -37,6 +37,18 @@ public interface LogConverter {
     @Nullable Map<String, Object> convert(LogEvent event);
 
     /**
+     * Whether this converter reads the location of the caller ({@link LogEvent#getSource()}), which is {@code null}
+     * otherwise, and under an asynchronous logger without {@code includeLocation="true"}: Log4j2 finds it by walking
+     * the stack of the application thread. Asked on that thread, for every event, of the converter the
+     * {@code Converter} attribute names (see {@link AbstractLogDeliveryAppender#requiresLocation()}).
+     *
+     * @return {@code true} if it reads the location of the caller, {@code false} by default
+     */
+    default boolean requiresLocation() {
+        return false;
+    }
+
+    /**
      * Creates the converter of the given class through its public constructor taking the configuration, the
      * one declaring the most specific type the configuration is an instance of when there are several:
      * {@link LogConfiguration}, or the configuration class of an appender.

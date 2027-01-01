@@ -681,6 +681,8 @@ group holding them: a test added, renamed or removed changes this list too.
 - Hands what a stop reports to the appender nested in its element, which it starts and stops itself
 - Delivers every message logged right before the context stops with no shutdownTimeout set
 - Delivers every message logged right before the application calls LogManager.shutdown()
+- Gives the caller location to the converter its Converter attribute names, if that one requires it
+- Leaves out the caller location for a converter its Converter attribute names that does not require it
 
 **Plugin builder**
 
@@ -799,7 +801,8 @@ What an application or an implementer has to know, which the README or the Javad
 - **A `CloseTimeout` of `0` does not wait,** where a `TransmissionTimeout` of `0` waits indefinitely: nearly
   everything pending is reported as dropped, 1,700 of 2,000 events with a system answering in 20 ms. A `null` one
   waits indefinitely, safe only with a transport whose future always completes.
-- **The caller location is left out** unless the appender overrides `requiresLocation()`.
+- **The caller location is left out** unless the converter named, or the appender, overrides `requiresLocation()`, and
+  under an asynchronous logger without `includeLocation="true"`.
 - **Messages are formatted on the logging thread,** unless Log4j2 is told to format them in the background, or the
   message is `@AsynchronouslyFormattable`.
 - **A document heavier than `MaxRequestBytes` is still sent,** alone.
