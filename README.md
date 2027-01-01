@@ -557,9 +557,18 @@ alert or a metrics library, instead of only reacting to listener callbacks:
   gauges, and the documents transmitted, the failed attempts and the documents dropped for whatever reason,
   those the queue discarded included, as counters that only ever grow.
 
+The appender is created by Log4j2, whose configuration gives it by its name. Look it up at each poll rather than keeping
+it: a reconfiguration replaces it, the former one reading `DOWN` for good, with counters that no longer move, and the
+new one counting from zero.
+
 ```java
-Gauge.builder("logs.pending", appender, a -> a.getMetrics().pendingDocuments()).register(registry);
-FunctionCounter.builder("logs.dropped", appender, a -> a.getMetrics().droppedDocuments()).register(registry);
+static AbstractLogDeliveryAppender<?> collector(LoggerContext context) {
+    return context.getConfiguration().getAppender("Collector");
+}
+
+LoggerContext context = (LoggerContext) LogManager.getContext(false);
+Gauge.builder("logs.pending", context, c -> collector(c).getMetrics().pendingDocuments()).register(registry);
+FunctionCounter.builder("logs.dropped", context, c -> collector(c).getMetrics().droppedDocuments()).register(registry);
 ```
 
 An alert can tolerate a short outage that retries absorb, and fire on one lasting longer. The status then has to
