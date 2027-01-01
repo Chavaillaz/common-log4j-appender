@@ -4872,6 +4872,36 @@ class BatcherTest {
                     .anyMatch(status -> status.getLevel() == Level.ERROR && status.getThrowable() == cause);
         }
 
+        @ParameterizedTest(name = "of {0} elements, or {1} bytes")
+        @CsvSource({"2, 1000", "1000, 20"})
+        @DisplayName("Logs the elements discarded past a pending limit as an error once a minute, and as warnings meanwhile")
+        void testDiscardsPastALimitAreLoggedAsAnErrorOnce(int maxPendingElements, long maxPendingBytes) throws Exception {
+            // given: a batch at its limit, which a failure holds off for an hour
+            Batcher<String> batcher = Batcher.<String>builder()
+                    .flushThreshold(2)
+                    .maxPendingElements(maxPendingElements)
+                    .elementSize(element -> 10)
+                    .maxPendingBytes(maxPendingBytes)
+                    .backoff(consecutiveFailures -> 3_600_000)
+                    .transport(elements -> completedFuture(TransmissionResult.failure(null)))
+                    .build();
+            batcher.add(List.of("a", "b"));
+            batcher.awaitPendingTransmissions();
+
+            // when: each element pushes another one out
+            List<StatusData> statuses = captureStatuses(() -> {
+                for (String element : List.of("c", "d", "e")) {
+                    batcher.add(List.of(element));
+                }
+            });
+
+            // then
+            assertThat(statuses)
+                    .filteredOn(status -> status.getMessage().getFormattedMessage().contains("exceeding the maximum pending"))
+                    .extracting(StatusData::getLevel)
+                    .containsExactly(Level.ERROR, Level.WARN, Level.WARN);
+        }
+
     }
 
     private static Batcher<String> batcher(int flushThreshold,

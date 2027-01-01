@@ -23,6 +23,7 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -30,6 +31,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Function;
 import java.util.function.ToLongFunction;
 
+import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.Logger;
 import org.apache.logging.log4j.status.StatusLogger;
 import org.jspecify.annotations.Nullable;
@@ -130,6 +132,16 @@ public class Batcher<T> {
      * the last request of a batch then tells it apart (see {@link #dispatch(List, boolean)}).
      */
     static final int OUTAGE_FAILURES = 100;
+
+    /**
+     * The least time between two discards past a pending limit logged as errors.
+     */
+    private static final long EXCESS_ERROR_INTERVAL_NANOS = Duration.ofMinutes(1).toNanos();
+
+    /**
+     * The end of the messages about such discards, for the one shown not to be taken for the only one.
+     */
+    private static final String EXCESS_ERROR_NOTE = ", logged as an error once a minute at most";
 
     /**
      * The most bytes one element counts for, 2 GiB: the most a Java array holds, so more than a request can
@@ -303,6 +315,11 @@ public class Batcher<T> {
     private volatile long lastSuccessNanos = System.nanoTime();
 
     /**
+     * The {@link System#nanoTime()} reading when a discard past a pending limit was last logged as an error.
+     */
+    private final AtomicLong lastExcessErrorNanos = new AtomicLong(System.nanoTime() - EXCESS_ERROR_INTERVAL_NANOS);
+
+    /**
      * Whether {@link #close(Duration)} was called, after which no element is accepted, since nothing would
      * transmit or report it. Raised before the close first takes {@link #lock}, so that {@link #add(List)}
      * reading it unset under the lock knows {@link #reportRemainingAsDropped()} will still see what it stacks.
@@ -447,7 +464,7 @@ public class Batcher<T> {
         }
         // Off the calling thread where possible (see ListenerNotifier.droppedInBackground())
         if (discarded != null) {
-            log.warn("Discarding {} oldest {}(s) after exceeding the maximum pending {}s of {}",
+            logExcess("Discarding {} oldest {}(s) after exceeding the maximum pending {}s of {}" + EXCESS_ERROR_NOTE,
                     discarded.size(), elementNoun, elementNoun, maxPendingElements);
             report(discarded, notifier::droppedInBackground);
         }
@@ -1066,8 +1083,23 @@ public class Batcher<T> {
      * @param oversized The elements discarded
      */
     private void logOversized(Chunk<T> oversized) {
-        log.warn("Discarding {} oldest or too heavy {}(s) after exceeding the maximum pending size of {} bytes",
+        logExcess("Discarding {} oldest or too heavy {}(s) after exceeding the maximum pending size of {} bytes"
+                        + EXCESS_ERROR_NOTE,
                 oversized.size(), elementNoun, maxPendingBytes);
+    }
+
+    /**
+     * Logs a discard past a pending limit as an error, which the status logger shows by default, but once a minute at
+     * most, and as a warning in between: while transmissions are held off, each element added discards another one.
+     *
+     * @param message    The message to log
+     * @param parameters The parameters of the message
+     */
+    private void logExcess(String message, Object... parameters) {
+        long now = System.nanoTime();
+        long last = lastExcessErrorNanos.get();
+        boolean shown = now - last >= EXCESS_ERROR_INTERVAL_NANOS && lastExcessErrorNanos.compareAndSet(last, now);
+        log.log(shown ? Level.ERROR : Level.WARN, message, parameters);
     }
 
     /**
@@ -1109,7 +1141,8 @@ public class Batcher<T> {
      */
     private void reportExcess(@Nullable Chunk<T> discarded, @Nullable Chunk<T> oversized) {
         if (discarded != null) {
-            log.warn("Discarding {} oldest {}(s) after exceeding the maximum pending {}s of {} while retrying",
+            logExcess("Discarding {} oldest {}(s) after exceeding the maximum pending {}s of {} while retrying"
+                            + EXCESS_ERROR_NOTE,
                     discarded.size(), elementNoun, elementNoun, maxPendingElements);
             report(discarded, notifier::dropped);
         }
