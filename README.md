@@ -631,7 +631,9 @@ of the `DeliveryOptions` it returns, all with usable defaults.
 Every setting is validated when `DeliveryOptions` is built: a count or size below `1`, a negative duration, or
 a `FlushInterval` or `TransmissionTimeout` under a millisecond throws an `IllegalArgumentException` naming it, so a misconfiguration
 fails the Log4j2 configuration rather than the delivery once it runs. A limit meant to be unbounded takes the
-largest value of its type, as its default does.
+largest value of its type, as its default does. An attribute Log4j2 cannot read as a number, `10s` for a duration for
+instance, does not get that far: it keeps its default, which Log4j2 only tells as a warning, shown with `status="WARN"`
+on the root `<Configuration>` element.
 
 ### Bounding by size rather than by count
 
