@@ -244,41 +244,18 @@ public abstract class AbstractBatchLogDelivery<C extends LogConfiguration> imple
      */
     @Override
     public void send(@Nullable List<@Nullable Map<String, Object>> documents) {
-        if (documents != null && !documents.isEmpty()) {
-            List<Map<String, Object>> filtered = withoutNullElements(documents);
-            if (!filtered.isEmpty()) {
-                batcher.add(filtered);
-            }
+        if (documents == null) {
+            return;
         }
-    }
-
-    /**
-     * Filters out the {@code null} elements of the given list, copying it only if it has any.
-     *
-     * @param documents The list of documents to filter
-     * @return The given list, or a copy of it without its null elements if it had any
-     */
-    private static List<Map<String, Object>> withoutNullElements(List<@Nullable Map<String, Object>> documents) {
-        int firstNullIndex = -1;
-        for (int i = 0; i < documents.size(); i++) {
-            if (documents.get(i) == null) {
-                firstNullIndex = i;
-                break;
-            }
-        }
-        if (firstNullIndex < 0) {
-            return documents;
-        }
-
-        List<Map<String, Object>> filtered = new ArrayList<>(documents.size() - 1);
-        filtered.addAll(documents.subList(0, firstNullIndex));
-        for (int i = firstNullIndex + 1; i < documents.size(); i++) {
-            Map<String, Object> document = documents.get(i);
+        List<Map<String, Object>> kept = new ArrayList<>(documents.size());
+        for (Map<String, Object> document : documents) {
             if (document != null) {
-                filtered.add(document);
+                kept.add(document);
             }
         }
-        return filtered;
+        if (!kept.isEmpty()) {
+            batcher.add(kept);
+        }
     }
 
     /**
