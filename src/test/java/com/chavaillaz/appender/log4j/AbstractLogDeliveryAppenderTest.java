@@ -466,7 +466,7 @@ class AbstractLogDeliveryAppenderTest {
             // then: the flush requested meanwhile ran as soon as the worker was done with the first event. It
             // used to be skipped for as long as the queue stayed full, which a steady load keeps it
             awaitSize(appender.getProcessedMessages(), 3);
-            assertThat(appender.getProcessedMessages().subList(0, 3)).containsExactly("first", "flush", "second");
+            assertThat(appender.getProcessedMessages()).startsWith("first", "flush", "second");
 
             // cleanup
             appender.stop(1, SECONDS);
