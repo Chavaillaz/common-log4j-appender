@@ -48,6 +48,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.chavaillaz.appender.DeliveryOptions;
+import com.chavaillaz.appender.LogConfiguration;
 import com.chavaillaz.appender.LogDelivery;
 import com.chavaillaz.appender.LogDeliveryListener;
 import com.chavaillaz.appender.RecordingAppender;
@@ -214,6 +215,35 @@ class PluginIntegrationTest {
         assertThat(PluginIntegrationTestAppender.RECEIVED_DOCUMENTS)
                 .extracting(document -> document.get("logmessage"))
                 .containsExactlyInAnyOrderElementsOf(IntStream.range(0, 10).mapToObj(i -> "message " + i).toList());
+    }
+
+    @Test
+    @DisplayName("Gives the caller location to the converter its Converter attribute names, if that one requires it")
+    void testNamedConverterRequiringTheLocationGetsIt() {
+        // given
+        Logger logger = startContext(Map.of(), Map.of("converter", LocationConverter.class.getName()));
+
+        // when
+        logger.info("hello");
+        context.stop();
+
+        // then
+        assertThat(PluginIntegrationTestAppender.RECEIVED_DOCUMENTS).singleElement().satisfies(document ->
+                assertThat(document.get("source").toString()).contains("testNamedConverterRequiringTheLocationGetsIt"));
+    }
+
+    @Test
+    @DisplayName("Leaves out the caller location for a converter its Converter attribute names that does not require it")
+    void testNamedConverterNotRequiringTheLocationDoesNotGetIt() {
+        // given
+        Logger logger = startContext(Map.of(), Map.of("converter", SourceConverter.class.getName()));
+
+        // when
+        logger.info("hello");
+        context.stop();
+
+        // then
+        assertThat(PluginIntegrationTestAppender.RECEIVED_DOCUMENTS).containsExactly(Map.of("source", "null"));
     }
 
     /**
@@ -607,6 +637,38 @@ class PluginIntegrationTest {
             // when / then
             assertThatThrownBy(() -> PluginIntegrationTestAppender.newBuilder().build())
                     .isInstanceOf(NullPointerException.class).hasMessage("name must not be null");
+        }
+
+    }
+
+    /**
+     * A converter keeping the caller location alone, without requiring it.
+     */
+    public static class SourceConverter implements LogConverter {
+
+        public SourceConverter(LogConfiguration configuration) {
+            // Nothing to configure
+        }
+
+        @Override
+        public Map<String, Object> convert(LogEvent event) {
+            return Map.of("source", String.valueOf(event.getSource()));
+        }
+
+    }
+
+    /**
+     * The same converter, requiring the caller location.
+     */
+    public static class LocationConverter extends SourceConverter {
+
+        public LocationConverter(LogConfiguration configuration) {
+            super(configuration);
+        }
+
+        @Override
+        public boolean requiresLocation() {
+            return true;
         }
 
     }
